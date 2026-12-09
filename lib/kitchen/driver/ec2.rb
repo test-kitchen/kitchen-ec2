@@ -23,6 +23,7 @@ require_relative "ec2_version"
 require_relative "aws/client"
 require_relative "aws/dedicated_hosts"
 require_relative "aws/instance_generator"
+require_relative "aws/ami_export"
 require_relative "aws/standard_platform"
 require_relative "aws/standard_platform/alma"
 require_relative "aws/standard_platform/amazon"
@@ -281,6 +282,11 @@ module Kitchen
         raise "#{e.message} in the specified region #{config[:region]}. Please check this AMI is available in this region."
       end
 
+      # Exports the provisioned instance into a private EBS-backed AMI.
+      def package(state)
+        Aws::AmiExport.new(self, instance, config, state).call
+      end
+
       def destroy(state)
         if state[:server_id]
           server = ec2.get_instance(state[:server_id])
@@ -351,7 +357,13 @@ module Kitchen
 
       # The actual platform is the platform detected from the image
       def actual_platform
-        @actual_platform ||= Aws::StandardPlatform.from_image(self, image) if image
+        return unless image
+
+        @actual_platform ||= if image.respond_to?(:description) && image.description == Aws::AmiExport::UBUNTU_DESCRIPTION
+                               Aws::StandardPlatform.from_platform_string(self, "ubuntu-24.04-#{image.architecture}")
+                             else
+                               Aws::StandardPlatform.from_image(self, image)
+                             end
       end
 
       def desired_platform

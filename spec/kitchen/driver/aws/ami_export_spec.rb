@@ -1,0 +1,307 @@
+# frozen_string_literal: true
+
+require "kitchen/driver/ec2"
+require "kitchen/transport/ssh"
+require "tmpdir"
+require "open3"
+
+RSpec.describe Kitchen::Driver::Ec2, "#package" do
+  let(:account) { "123456789012" }
+  let(:source) { "i-1234" }
+  let(:copy) { "i-5678" }
+  let(:capture) { "ami-1234" }
+  let(:artifact) { "ami-5678" }
+  let(:name) { "provisioned-image" }
+  let(:base) { "ami-0001" }
+  let(:official_image) do
+    {
+      owner_id: "099720109477",
+      name: "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261201",
+      image_id: base,
+      root_device_name: "/dev/sda1",
+      block_device_mappings: [{ device_name: "/dev/sda1", ebs: { snapshot_id: "snap-0001" } }],
+    }
+  end
+  let(:state) { { server_id: source, hostname: "192.0.2.1", username: "ubuntu", ssh_key: "/example/key" } }
+  let(:client) { Aws::EC2::Client.new(region: "us-west-2", stub_responses: true) }
+  let(:sts) { Aws::STS::Client.new(region: "us-west-2", stub_responses: { get_caller_identity: { account: account } }) }
+  let(:transport) { instance_double(Kitchen::Transport::Ssh, name: "Ssh", cleanup!: nil) }
+  let(:connection) { instance_double(Kitchen::Transport::Ssh::Connection, wait_until_ready: nil, execute: nil, upload: nil) }
+  let(:instance) { instance_double(Kitchen::Instance, name: "build-ubuntu", transport: transport, logger: Logger.new(StringIO.new)) }
+  let(:config) do
+    {
+      kitchen_root: @root, image_id: base, instance_type: "t3.micro", interface: "public",
+      ami_export: { name: name, prepare_script: "prepare.sh", timeout: 60 },
+    }
+  end
+  let(:driver) { described_class.new(config) }
+  let(:state_file) { Kitchen::StateFile.new(@root, instance.name) }
+
+  around do |example|
+    Dir.mktmpdir do |root|
+      @root = root
+      example.run
+    end
+  end
+
+  before do
+    @power = { source => "running", copy => "running" }
+    @images = {}
+    @snapshots = []
+    @key_pair = nil
+    @copy_tags = nil
+    @writes = []
+    @source_address = "192.0.2.1"
+    @copy_address = "192.0.2.3"
+    File.write(File.join(@root, "prepare.sh"), "#!/bin/sh\nexit 0\n")
+    state_file.write(state)
+
+    allow(driver).to receive(:instance).and_return(instance)
+    allow(driver).to receive(:ec2).and_return(instance_double(Kitchen::Driver::Aws::Client, client: client))
+    allow(Aws::STS::Client).to receive(:new).and_return(sts)
+    allow(transport).to receive(:connection).and_return(connection)
+    allow(transport).to receive(:[]).with(:password).and_return(nil)
+    stub_const("Kitchen::Driver::Aws::AmiExport::POLL_INTERVAL", 0.001)
+    client.stub_responses(:describe_instance_types, instance_types: [{ instance_type: "t3.micro", instance_storage_supported: false }])
+    client.stub_responses(:describe_subnets, subnets: [{ subnet_id: "subnet-1234", map_public_ip_on_launch: true }])
+    client.stub_responses(:describe_instances, ->(context) do
+      id = context.params.fetch(:instance_ids).first
+      { reservations: [{ owner_id: account, instances: [server_data(id)] }] }
+    end)
+    client.stub_responses(:describe_images, ->(context) do
+      filters = context.params[:filters]
+      image = filters ? @images[filters.first[:values].first] : official_image
+      image = nil if @hide_artifact && image&.fetch(:image_id) == artifact
+      { images: [image].compact }
+    end)
+    client.stub_responses(:describe_key_pairs, ->(_) { { key_pairs: [@key_pair].compact } })
+    client.stub_responses(:create_key_pair, ->(context) do
+      write(context) do |params|
+        @key_pair = { key_name: params[:key_name], key_pair_id: "key-1234", tags: params[:tag_specifications].first[:tags] }
+      end
+    end)
+    client.stub_responses(:delete_key_pair, ->(context) do
+      write(context) { @key_pair = nil; {} }
+    end)
+    client.stub_responses(:stop_instances, ->(context) do
+      write(context) { |params| @power[params[:instance_ids].first] = "stopped"; {} }
+    end)
+    client.stub_responses(:start_instances, ->(context) do
+      write(context) { @power[source] = "running"; @source_address = "192.0.2.2"; {} }
+    end)
+    client.stub_responses(:create_image, ->(context) do
+      write(context) { |params| create_image(params) }
+    end)
+    client.stub_responses(:describe_snapshots, ->(context) do
+      filters = context.params[:filters]
+      role = filters.find { |filter| filter[:name] == "tag:test-kitchen:export-role" }[:values].first
+      { snapshots: @snapshots.select { |snapshot| snapshot[:tags].any? { |tag| tag[:value] == role } } }
+    end)
+    client.stub_responses(:run_instances, ->(context) do
+      write(context) do |params|
+        @copy_tags = params[:tag_specifications].find { |spec| spec[:resource_type] == "instance" }[:tags]
+        { instances: [server_data(copy)] }
+      end
+    end)
+    client.stub_responses(:terminate_instances, ->(context) do
+      write(context) { @power[copy] = "terminated"; {} }
+    end)
+    client.stub_responses(:deregister_image, ->(context) do
+      write(context) { |params| @images.delete_if { |_, image| image[:image_id] == params[:image_id] }; {} }
+    end)
+    client.stub_responses(:delete_snapshot, ->(context) do
+      write(context) { |params| @snapshots.reject! { |snapshot| snapshot[:snapshot_id] == params[:snapshot_id] }; {} }
+    end)
+  end
+
+  def server_data(id)
+    {
+      instance_id: id, image_id: id == source ? base : capture, state: { name: @power.fetch(id) },
+      instance_type: "t3.micro", root_device_type: "ebs", virtualization_type: "hvm",
+      root_device_name: "/dev/sda1", placement: { tenancy: "default" }, subnet_id: "subnet-1234",
+      block_device_mappings: @disks || [{ device_name: "/dev/sda1", ebs: { volume_id: "vol-1234" } }],
+      network_interfaces: [{ network_interface_id: "eni-1234" }],
+      security_groups: [{ group_id: "sg-1234" }],
+      public_ip_address: id == source ? @source_address : @copy_address, tags: @copy_tags || [],
+    }
+  end
+
+  def write(context)
+    return "DryRunOperation" if context.params[:dry_run]
+
+    @writes << [context.operation_name, context.params]
+    yield(context.params)
+  end
+
+  def create_image(params)
+    instance_id = params[:instance_id]
+    expect(@power[instance_id]).to eq("stopped")
+    expect(params[:no_reboot]).to be(true)
+    tags = params[:tag_specifications].first[:tags]
+    id = instance_id == source ? capture : artifact
+    @images[params[:name]] = {
+      name: params[:name], image_id: id, owner_id: account, source_instance_id: instance_id,
+      state: (instance_id == copy && @failed_artifact ? "failed" : "available"), public: false,
+      tags: tags, description: params[:description], architecture: "x86_64",
+    }
+    @snapshots << { snapshot_id: "snap-#{id}", volume_id: "vol-1234", state: "completed", tags: tags }
+    if @lose_artifact_response && instance_id == copy
+      return "RequestTimeout"
+    end
+    { image_id: id }
+  end
+
+  def journal
+    JSON.parse(File.read(Dir.glob(File.join(@root, ".kitchen", "ec2-exports", "*.json")).first))
+  end
+
+  it "restores a running source, cleans up copy resources, and hands off the exact AMI" do
+    expect(driver.package(state)).to eq(artifact)
+    expect(state_file.read).to eq(state.merge(hostname: "192.0.2.2"))
+    expect(transport).to have_received(:connection).with(state.merge(hostname: "192.0.2.2"))
+    expect(connection).to have_received(:upload).with([File.join(@root, "prepare.sh")], /\/prepare\z/)
+    expect(@power).to eq(source => "running", copy => "terminated")
+    expect(@images.keys).to eq([name])
+    expect(@snapshots.map { |snapshot| snapshot[:snapshot_id] }).to eq(["snap-#{artifact}"])
+    expect(@key_pair).to be_nil
+    expect(journal).to include("artifact_id" => artifact, "phase" => "ready")
+    expect(journal.to_s).not_to include(state[:ssh_key])
+
+    operations = @writes.map(&:first)
+    expect(operations.index(:start_instances)).to be < operations.index(:run_instances)
+    launch = @writes.assoc(:run_instances).last
+    expect(launch).not_to have_key(:key_name)
+    expect(launch).not_to have_key(:iam_instance_profile)
+
+    image = Aws::EC2::Types::Image.new(**@images.fetch(name).merge(name: "CentOS-8-clone"))
+    allow(driver).to receive(:image).and_return(image)
+    expect(driver.actual_platform.username).to eq("ubuntu")
+    generator = Kitchen::Driver::Aws::InstanceGenerator.new(config.merge(image_id: artifact, user_data: nil), driver.ec2, instance.logger)
+    expect(generator.ec2_instance_data[:image_id]).to eq(artifact)
+
+    @power[source] = "terminated"
+    state_file.destroy
+    expect(@images.fetch(name)[:image_id]).to eq(artifact)
+    expect(driver.package(state)).to eq(artifact)
+  end
+
+  it "generates valid shell for the guest validation commands" do
+    guest = Kitchen::Driver::Aws::AmiExportGuest
+    [guest::PROBE, guest::CHECK_PREPARED].each do |command|
+      _, error, status = Open3.capture3("/bin/sh", "-n", stdin_data: command)
+      expect(status.success?).to be(true), error
+    end
+  end
+
+  it "leaves a stopped source stopped" do
+    @power[source] = "stopped"
+    @source_address = nil
+    expect(driver.package(state)).to eq(artifact)
+    expect(@power[source]).to eq("stopped")
+    expect(@writes.map(&:first)).not_to include(:start_instances)
+    expect(@writes.select { |operation, _| operation == :stop_instances }.map(&:last))
+      .to eq([{ instance_ids: [copy] }])
+  end
+
+  it "rejects a second disk before any cloud mutation" do
+    @disks = %w[/dev/sda1 /dev/sdb].map { |device| { device_name: device, ebs: { volume_id: "vol-1234" } } }
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /no additional disks/)
+    expect(@writes).to be_empty
+  end
+
+  it "rejects a destination collision before any cloud mutation" do
+    @images[name] = { name: name, image_id: "ami-9999", owner_id: account }
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /already belongs/)
+    expect(@writes).to be_empty
+  end
+
+  it "rejects an export already owned by another process without changing the source" do
+    @key_pair = { key_name: "test-kitchen-export-#{source}", key_pair_id: "key-9999", tags: [] }
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /belongs to another export/)
+    expect(@writes).to be_empty
+    expect(@key_pair[:key_pair_id]).to eq("key-9999")
+  end
+
+  it "cleans up and records a terminal failure when preparation fails" do
+    allow(connection).to receive(:execute).with(/sudo -n \/bin\/sh \/tmp/).and_raise(Kitchen::Transport::SshFailed, "failed")
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Preparation failed/)
+    expect(@power).to eq(source => "running", copy => "terminated")
+    expect(@images).to be_empty
+    expect(@snapshots).to be_empty
+    expect(journal).to include("phase" => "failed")
+  end
+
+  it "restores the source after losing the response to its stop request" do
+    lost_response = true
+    client.stub_responses(:stop_instances, ->(context) do
+      write(context) do |params|
+        id = params[:instance_ids].first
+        @power[id] = "stopped"
+        if id == source && lost_response
+          lost_response = false
+          next "RequestTimeout"
+        end
+
+        {}
+      end
+    end)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    expect(@power[source]).to eq("running")
+    expect(journal).to include("restore_source" => false)
+    expect(@images).to be_empty
+    expect(driver.package(state)).to eq(artifact)
+  end
+
+  it "recovers the same image after CreateImage reached EC2 and its response was lost" do
+    @lose_artifact_response = true
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    attempt = journal.fetch("id")
+    expect(@power[copy]).to eq("stopped")
+    expect(driver.package(state)).to eq(artifact)
+    expect(journal).to include("id" => attempt, "artifact_id" => artifact, "phase" => "ready")
+    final_submissions = @writes.count { |operation, params| operation == :create_image && params[:instance_id] == copy }
+    expect(final_submissions).to eq(1)
+  end
+
+  it "never resubmits an acknowledged artifact when subsequent reads cannot see it" do
+    @hide_artifact = true
+    config[:ami_export][:timeout] = 1
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /#{artifact}.*timed out/)
+    expect(journal).to include("phase" => "image", "artifact_id" => artifact)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /#{artifact}.*timed out/)
+    final_submissions = @writes.count { |operation, params| operation == :create_image && params[:instance_id] == copy }
+    expect(final_submissions).to eq(1)
+  end
+
+  it "does not deregister a destination that another actor creates during preparation" do
+    allow(connection).to receive(:upload) do
+      @images[name] = { name: name, image_id: "ami-9999", owner_id: account }
+    end
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /occupied by an unrelated image/)
+    expect(@images.keys).to eq([name])
+    expect(@images[name][:image_id]).to eq("ami-9999")
+    expect(@power[copy]).to eq("terminated")
+  end
+
+  it "cleans up a definitively failed final AMI and its backing snapshot" do
+    @failed_artifact = true
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /#{artifact} is failed/)
+    expect(@images).to be_empty
+    expect(@snapshots).to be_empty
+    expect(journal).to include("phase" => "failed", "artifact_id" => artifact)
+  end
+
+  it "reports an acknowledged AMI and resumes cleanup without creating another image" do
+    client.stub_responses(:delete_snapshot, "UnauthorizedOperation")
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /#{artifact}.*cleanup pending/)
+    attempt = journal.fetch("id")
+    expect(journal).to include("phase" => "cleanup", "artifact_id" => artifact)
+
+    client.stub_responses(:delete_snapshot, ->(context) do
+      write(context) { |params| @snapshots.reject! { |snapshot| snapshot[:snapshot_id] == params[:snapshot_id] }; {} }
+    end)
+    expect(driver.package(state)).to eq(artifact)
+    expect(journal).to include("id" => attempt, "phase" => "ready")
+    expect(@writes.count { |operation, _| operation == :create_image }).to eq(2)
+  end
+end
