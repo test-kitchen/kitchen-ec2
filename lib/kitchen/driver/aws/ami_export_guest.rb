@@ -49,6 +49,10 @@ module Kitchen
             raise AmiExport::Failed, "AMI export requires the SSH transport with key authentication."
           end
 
+          if @driver[:use_ssm_session_manager]
+            raise AmiExport::Failed, "AMI export requires SSH access to the disposable copy without a Systems Manager instance profile."
+          end
+
           load_script(path)
         end
 
@@ -80,6 +84,7 @@ module Kitchen
               connection.wait_until_ready
               connection.execute("cloud-init status --wait")
               connection.execute(shell(PROBE))
+              connection.execute("test \"$(cloud-init query instance_id)\" = #{Shellwords.escape(copy.instance_id)}")
               connection.execute("mkdir -m 700 #{path}")
               begin
                 connection.upload([@script], "#{path}/prepare")
@@ -128,7 +133,12 @@ module Kitchen
             raise AmiExport::Pending, "EC2 has yet to assign the selected SSH address to #{server.instance_id}."
           end
 
-          @state.merge(hostname: host)
+          state = @state.merge(hostname: host, server_id: server.instance_id)
+          if server.instance_id != @state[:server_id] && @driver[:use_instance_connect]
+            state.delete(:ssh_proxy_command)
+            state.delete(:instance_connect_config)
+          end
+          state
         end
 
         def connect(server)

@@ -36,7 +36,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   let(:config) do
     {
       kitchen_root: @root, image_id: base, instance_type: "t3.micro", interface: "public",
-      ami_export: { name: name, prepare_script: "prepare.sh", timeout: 60 },
+      ami_export: { name: name, prepare_script: "prepare.sh", timeout: 60 }
     }
   end
   let(:driver) { described_class.new(config) }
@@ -127,7 +127,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
       block_device_mappings: @disks || [{ device_name: "/dev/sda1", ebs: { volume_id: "vol-1234" } }],
       network_interfaces: [{ network_interface_id: "eni-1234" }],
       security_groups: [{ group_id: "sg-1234" }],
-      public_ip_address: id == source ? @source_address : @copy_address, tags: @copy_tags || [],
+      public_ip_address: id == source ? @source_address : @copy_address, tags: @copy_tags || []
     }
   end
 
@@ -147,12 +147,13 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     @images[params[:name]] = {
       name: params[:name], image_id: id, owner_id: account, source_instance_id: instance_id,
       state: (instance_id == copy && @failed_artifact ? "failed" : "available"), public: false,
-      tags: tags, description: params[:description], architecture: "x86_64",
+      tags: tags, description: params[:description], architecture: "x86_64"
     }
     @snapshots << { snapshot_id: "snap-#{id}", volume_id: "vol-1234", state: "completed", tags: tags }
     if @lose_artifact_response && instance_id == copy
       return "RequestTimeout"
     end
+
     { image_id: id }
   end
 
@@ -164,7 +165,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(driver.package(state)).to eq(artifact)
     expect(state_file.read).to eq(state.merge(hostname: "192.0.2.2"))
     expect(transport).to have_received(:connection).with(state.merge(hostname: "192.0.2.2"))
-    expect(connection).to have_received(:upload).with([File.join(@root, "prepare.sh")], /\/prepare\z/)
+    expect(connection).to have_received(:upload).with([File.join(@root, "prepare.sh")], %r{/prepare\z})
     expect(@power).to eq(source => "running", copy => "terminated")
     expect(@images.keys).to eq([name])
     expect(@snapshots.map { |snapshot| snapshot[:snapshot_id] }).to eq(["snap-#{artifact}"])
@@ -291,7 +292,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   end
 
   it "rejects a second disk before any cloud mutation" do
-    @disks = %w[/dev/sda1 /dev/sdb].map { |device| { device_name: device, ebs: { volume_id: "vol-1234" } } }
+    @disks = %w{/dev/sda1 /dev/sdb}.map { |device| { device_name: device, ebs: { volume_id: "vol-1234" } } }
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /no additional disks/)
     expect(@writes).to be_empty
   end
@@ -309,8 +310,45 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(@key_pair[:key_pair_id]).to eq("key-9999")
   end
 
+  it "refreshes native Instance Connect routing for the disposable copy" do
+    config[:use_instance_connect] = true
+    config[:instance_connect_endpoint_id] = "eice-example"
+    state[:ssh_proxy_command] = "aws ec2-instance-connect open-tunnel --instance-id #{source}"
+    state[:instance_connect_config] = { server_id: source }
+    allow(driver).to receive(:instance_connect_refresh_key)
+    native_transport = Kitchen::Transport::Ssh.new({})
+    allow(instance).to receive(:transport).and_return(native_transport)
+    received_states = []
+    allow(native_transport).to receive(:connection) do |connection_state|
+      received_states << connection_state
+      connection
+    end
+    driver.send(:instance_connect_setup_override, instance)
+
+    expect(driver.package(state)).to eq(artifact)
+    expect(driver).to have_received(:instance_connect_refresh_key).with(hash_including(server_id: copy))
+    expect(received_states).to include(a_hash_including(
+      server_id: copy, ssh_proxy_command: /--instance-id #{copy} /,
+      instance_connect_config: a_hash_including(server_id: copy)
+    ))
+    expect(state[:ssh_proxy_command]).to end_with(source)
+  end
+
+  it "refuses to run preparation when the SSH target identifies as another instance" do
+    allow(connection).to receive(:execute).with(/cloud-init query instance_id/).and_raise(Kitchen::Transport::SshFailed, "wrong guest")
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Preparation failed/)
+    expect(connection).not_to have_received(:upload)
+    expect(@power).to eq(source => "running", copy => "terminated")
+  end
+
+  it "rejects Session Manager before changing the source" do
+    config[:use_ssm_session_manager] = true
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Systems Manager instance profile/)
+    expect(@writes).to be_empty
+  end
+
   it "cleans up and records a terminal failure when preparation fails" do
-    allow(connection).to receive(:execute).with(/sudo -n \/bin\/sh \/tmp/).and_raise(Kitchen::Transport::SshFailed, "failed")
+    allow(connection).to receive(:execute).with(%r{sudo -n /bin/sh /tmp}).and_raise(Kitchen::Transport::SshFailed, "failed")
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Preparation failed/)
     expect(@power).to eq(source => "running", copy => "terminated")
     expect(@images).to be_empty

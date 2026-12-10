@@ -458,7 +458,9 @@ script path is relative to the Kitchen project. Kitchen uploads the script
 to the disposable copy and runs it with `sudo -n /bin/sh`. The copy uses the
 source subnet, security groups and existing on-disk SSH access. It launches
 without source user data or an instance profile. Keep the source reachable
-over SSH so Kitchen can check it after a restart.
+over SSH so Kitchen can check it after a restart. You can connect through
+an EC2 Instance Connect Endpoint. Session Manager transport requires an
+instance profile on the copy and is unsupported for AMI export.
 
 Your script must remove build access and identity while preserving the
 software and configuration you want to distribute. This example assumes the
