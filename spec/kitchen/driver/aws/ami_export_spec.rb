@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "kitchen/driver/ec2"
+require "kitchen/driver/aws/ami_inspector_scan"
 require "kitchen/transport/ssh"
 require "tmpdir"
 require "open3"
@@ -19,7 +20,11 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
       name: "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261201",
       image_id: base,
       root_device_name: "/dev/sda1",
-      block_device_mappings: [{ device_name: "/dev/sda1", ebs: { snapshot_id: "snap-0001" } }],
+      block_device_mappings: [
+        { device_name: "/dev/sda1", ebs: { snapshot_id: "snap-0001" } },
+        { device_name: "/dev/sdb", virtual_name: "ephemeral0" },
+        { device_name: "/dev/sdc", virtual_name: "ephemeral1" },
+      ],
     }
   end
   let(:state) { { server_id: source, hostname: "192.0.2.1", username: "ubuntu", ssh_key: "/example/key" } }
@@ -63,6 +68,10 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     allow(transport).to receive(:[]).with(:password).and_return(nil)
     stub_const("Kitchen::Driver::Aws::AmiExport::POLL_INTERVAL", 0.001)
     client.stub_responses(:describe_instance_types, instance_types: [{ instance_type: "t3.micro", instance_storage_supported: false }])
+    client.stub_responses(:describe_volumes, ->(context) do
+      volumes = context.params[:volume_ids] ? [{ volume_id: "vol-1234", encrypted: true, kms_key_id: "key-test" }] : []
+      { volumes: volumes }
+    end)
     client.stub_responses(:describe_subnets, subnets: [{ subnet_id: "subnet-1234", map_public_ip_on_launch: true }])
     client.stub_responses(:describe_instances, ->(context) do
       id = context.params.fetch(:instance_ids).first
@@ -92,11 +101,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     client.stub_responses(:create_image, ->(context) do
       write(context) { |params| create_image(params) }
     end)
-    client.stub_responses(:describe_snapshots, ->(context) do
-      filters = context.params[:filters]
-      role = filters.find { |filter| filter[:name] == "tag:test-kitchen:export-role" }[:values].first
-      { snapshots: @snapshots.select { |snapshot| snapshot[:tags].any? { |tag| tag[:value] == role } } }
-    end)
+    client.stub_responses(:describe_snapshots, ->(_) { { snapshots: @snapshots } })
     client.stub_responses(:run_instances, ->(context) do
       write(context) do |params|
         @copy_tags = params[:tag_specifications].find { |spec| spec[:resource_type] == "instance" }[:tags]
@@ -170,6 +175,9 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     operations = @writes.map(&:first)
     expect(operations.index(:start_instances)).to be < operations.index(:run_instances)
     launch = @writes.assoc(:run_instances).last
+    expect(launch[:block_device_mappings]).to eq([
+      { device_name: "/dev/sda1", ebs: { delete_on_termination: true, encrypted: true, kms_key_id: "key-test" } },
+    ])
     expect(launch).not_to have_key(:key_name)
     expect(launch).not_to have_key(:iam_instance_profile)
 
@@ -183,6 +191,85 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     state_file.destroy
     expect(@images.fetch(name)[:image_id]).to eq(artifact)
     expect(driver.package(state)).to eq(artifact)
+  end
+
+  describe "#publish with Inspector" do
+    let(:inspector) { Aws::Inspector2::Client.new(region: "us-west-2", stub_responses: true) }
+    let(:scan_id) { "aabb1234" }
+    let(:scan_status) do
+      { scan_id: scan_id, resource_id: artifact, resource_type: "AMI", started_at: Time.utc(2026, 12, 10),
+        scan_status: "SUCCESSFUL" }
+    end
+
+    before do
+      allow(Aws::Inspector2::Client).to receive(:new).and_return(inspector)
+      inspector.stub_responses(:start_on_demand_scan, scan_id: scan_id)
+      inspector.stub_responses(:get_on_demand_scan_status, scan_status)
+    end
+
+    it "does not create an Inspector client by default" do
+      expect(driver.publish(state)).to eq(artifact)
+      expect(Aws::Inspector2::Client).not_to have_received(:new)
+    end
+
+    context "when opted in" do
+      before { config[:ami_export][:inspector_scan] = true }
+
+      it "scans the finished private AMI once and reuses the journal on publish" do
+        inspector.stub_responses(:start_on_demand_scan, ->(context) do
+          expect(@power.fetch(copy)).to eq("terminated")
+          expect(context.params).to include(resource_id: artifact, resource_type: "AMI")
+          expect(context.params[:client_token]).to match(/\A[0-9a-f-]+\z/)
+          { scan_id: scan_id }
+        end)
+
+        expect(driver.publish(state)).to eq(artifact)
+        expect(driver.publish(state)).to eq(artifact)
+        requests = inspector.api_requests
+        expect(requests.map { |request| request[:operation_name] }).to eq(%i{start_on_demand_scan get_on_demand_scan_status})
+        expect(requests.last[:params]).to include(resource_id: artifact, scan_id: scan_id, resource_type: "AMI")
+      end
+
+      it "does not scan during snapshot export" do
+        expect(driver.package(state)).to eq(artifact)
+        expect(Aws::Inspector2::Client).not_to have_received(:new)
+      end
+
+      it "resumes a timed-out scan without submitting another scan" do
+        stub_const("Kitchen::Driver::Aws::AmiInspectorScan::TIMEOUT", 0)
+        inspector.stub_responses(:get_on_demand_scan_status,
+          [scan_status.merge(scan_status: "IN_PROGRESS"), scan_status])
+
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /still running/)
+        expect(driver.publish(state)).to eq(artifact)
+        expect(inspector.api_requests.count { |request| request[:operation_name] == :start_on_demand_scan }).to eq(1)
+      end
+
+      it "reuses the request token when the scan start response is lost" do
+        inspector.stub_responses(:start_on_demand_scan, ["InternalServerException", { scan_id: scan_id }])
+
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /could not finish scanning/)
+        expect(driver.publish(state)).to eq(artifact)
+        start_requests = inspector.api_requests.select { |request| request[:operation_name] == :start_on_demand_scan }
+        expect(start_requests.length).to eq(2)
+        expect(start_requests.map { |request| request[:params][:client_token] }.uniq.length).to eq(1)
+      end
+
+      it "reports a failed scan and retains the AMI" do
+        inspector.stub_responses(:get_on_demand_scan_status,
+          scan_status.merge(scan_status: "FAILED", scan_status_reason: "ACCESS_DENIED"))
+
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /FAILED ACCESS_DENIED/)
+        expect(@images.fetch(name).fetch(:image_id)).to eq(artifact)
+      end
+
+      it "does not contact Inspector when exporting fails" do
+        allow(connection).to receive(:upload).and_raise(Kitchen::Transport::TransportFailed, "upload failed")
+
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError)
+        expect(inspector.api_requests).to be_empty
+      end
+    end
   end
 
   it "generates valid shell for the guest validation commands" do

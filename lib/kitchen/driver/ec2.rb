@@ -287,6 +287,10 @@ module Kitchen
         Aws::AmiExport.new(self, instance, config, state).call
       end
 
+      def publish(state)
+        Aws::AmiExport.new(self, instance, config, state).call(publish: true)
+      end
+
       def destroy(state)
         if state[:server_id]
           server = ec2.get_instance(state[:server_id])

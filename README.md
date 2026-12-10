@@ -101,6 +101,37 @@ definitively, request another attempt with a new name. Keep the journal
 while recovery is pending. It identifies the resources that Kitchen can
 safely reconcile and the source lock it can release.
 
+## Scan a published AMI with Amazon Inspector
+
+Enable the post-publish hook under `driver.ami_export`. The setting defaults
+to `false`. It applies to `kitchen publish` and the publish step in
+`kitchen build` on Test Kitchen versions that provide those commands.
+
+```yaml
+driver:
+  name: ec2
+  ami_export:
+    name: app-ubuntu-24.04-v1
+    prepare_script: prepare-ami.sh
+    inspector_scan: true
+```
+
+Kitchen starts one on-demand scan of the finished private AMI and waits up to
+30 minutes for it to succeed. On success it reports the scan ID and how to
+open the findings. Finding severity is for the caller to evaluate before
+sharing the AMI. A failed or incomplete scan fails the publish command and
+leaves the private AMI available for investigation. Keep the export journal
+and retry the same publish to resume an in-progress scan without requesting
+another one. Amazon Inspector charges per scan.
+
+The AWS identity used by the driver needs `inspector2:StartOnDemandScan`
+and `inspector2:GetOnDemandScanStatus`. The start API also checks
+`iam:CreateServiceLinkedRole` for `ami.inspector2.amazonaws.com`, including
+when the AMI Inspector service-linked role already exists. Use
+`ec2:GetImageFindings` to read findings.
+The AMI and its backing snapshots must be owned by the caller's account.
+See [Amazon Inspector on-demand AMI scans](https://docs.aws.amazon.com/inspector/latest/user/machine-image-on-demand.html).
+
 ## Development
 
 * Source hosted at [GitHub][repo]

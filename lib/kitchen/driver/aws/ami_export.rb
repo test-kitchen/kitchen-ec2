@@ -38,8 +38,9 @@ module Kitchen
           @guest = AmiExportGuest.new(driver, instance, @kitchen_root, state)
         end
 
-        def call
+        def call(publish: false)
           validate_settings
+          configure_inspector_scan if publish
           @deadline = clock + @timeout
           @account = ::Aws::STS::Client.new(region: @region, credentials: @client.config.credentials,
             http_proxy: @client.config.http_proxy, ssl_verify_peer: @client.config.ssl_verify_peer,
@@ -89,6 +90,18 @@ module Kitchen
           end
         end
 
+        def configure_inspector_scan
+          enabled = @settings.fetch(:inspector_scan, false)
+          return if enabled == false
+
+          unless enabled == true
+            raise Failed, "driver.ami_export.inspector_scan must be true or false."
+          end
+
+          require_relative "ami_inspector_scan"
+          @inspector_scan = AmiInspectorScan.new(@driver, @client.config)
+        end
+
         def with_journal
           dir = File.join(@kitchen_root, ".kitchen", "ec2-exports")
           FileUtils.mkdir_p(dir, mode: 0o700)
@@ -121,7 +134,7 @@ module Kitchen
           id = SecureRandom.uuid
           capture_name = "test-kitchen-copy-#{id}"
           dry_run(:create_image, **image_request(@source_id, capture_name, CAPTURE, id))
-          options = copy_options(source)
+          options = copy_options(source, disk.volume_id)
           dry_run(:run_instances, **build_copy_request(options, source.image_id, id))
           dry_run(:create_key_pair, key_name: lock_name, key_type: "ed25519",
             tag_specifications: [tag_spec("key-pair", "lock", id)])
@@ -159,7 +172,7 @@ module Kitchen
           type = @client.describe_instance_types(instance_types: [source.instance_type]).instance_types.first
           unless source.root_device_type == "ebs" && source.block_device_mappings.length == 1 &&
               mapping.device_name == source.root_device_name && mapping.ebs&.volume_id &&
-              image.block_device_mappings.all? { |device| device.device_name == image.root_device_name } &&
+              image.block_device_mappings.all? { |device| device.device_name == image.root_device_name || device.virtual_name&.match?(/\Aephemeral[0-9]+\z/) } &&
               type && !type.instance_storage_supported
             raise Failed, "AMI export requires one EBS root disk and no additional disks or instance store."
           end
@@ -370,8 +383,12 @@ module Kitchen
           copy
         end
 
-        def copy_options(source)
+        def copy_options(source, source_volume_id)
+          volume = @client.describe_volumes(volume_ids: [source_volume_id]).volumes.first
+          raise Failed, "Cannot inspect the source EBS volume." unless volume
+
           {
+            encrypted: volume.encrypted, kms_key_id: volume.kms_key_id,
             instance_type: source.instance_type, subnet_id: source.subnet_id,
             groups: source.security_groups.map(&:group_id), public_ip: public_ip?(source),
             root: source.root_device_name
@@ -388,6 +405,11 @@ module Kitchen
         end
 
         def build_copy_request(options, image_id, export_id)
+          ebs = { delete_on_termination: true }
+          if options[:encrypted]
+            ebs[:encrypted] = true
+            ebs[:kms_key_id] = options[:kms_key_id] if options[:kms_key_id]
+          end
           {
             image_id: image_id, instance_type: options.fetch(:instance_type),
             min_count: 1, max_count: 1, client_token: export_id,
@@ -396,7 +418,7 @@ module Kitchen
               device_index: 0, subnet_id: options.fetch(:subnet_id), groups: options.fetch(:groups),
               associate_public_ip_address: options.fetch(:public_ip), delete_on_termination: true
             }],
-            block_device_mappings: [{ device_name: options.fetch(:root), ebs: { delete_on_termination: true } }],
+            block_device_mappings: [{ device_name: options.fetch(:root), ebs: ebs }],
             tag_specifications: %w{instance volume network-interface}.map { |type| tag_spec(type, CAPTURE, export_id) }
           }
         end
@@ -626,7 +648,9 @@ module Kitchen
         end
 
         def tagged_snapshots(role)
-          @client.describe_snapshots(owner_ids: ["self"], filters: tag_filters(role)).flat_map(&:snapshots)
+          @client.describe_snapshots(owner_ids: [@account]).flat_map(&:snapshots).select do |snapshot|
+            tagged?(snapshot, role)
+          end
         end
 
         def tag_spec(type, role, export_id = @record["id"])
@@ -701,8 +725,21 @@ module Kitchen
 
         def handoff(image)
           report_artifact
+          run_inspector_scan(image.image_id) if @inspector_scan
           @driver.info("AMI #{image.image_id} ready for handoff. Set driver.image_id to #{image.image_id}.")
           image.image_id
+        end
+
+        def run_inspector_scan(image_id)
+          if @record["inspector_scan_complete"]
+            @driver.info("Inspector scan #{@record["inspector_scan_id"]} previously succeeded for AMI #{image_id}.")
+            return
+          end
+
+          @inspector_scan.call(image_id, @record.fetch("id"), @record["inspector_scan_id"]) do |scan_id|
+            save("inspector_scan_id" => scan_id)
+          end
+          save("inspector_scan_complete" => true)
         end
 
         def summary
