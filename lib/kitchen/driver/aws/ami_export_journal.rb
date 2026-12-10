@@ -5,6 +5,8 @@ require "fileutils" unless defined?(FileUtils)
 require "json" unless defined?(JSON)
 require "tempfile" unless defined?(Tempfile)
 
+require_relative "ami_export_errors"
+
 module Kitchen
   module Driver
     class Aws
@@ -23,7 +25,7 @@ module Kitchen
           FileUtils.mkdir_p(@directory, mode: 0o700)
           File.open("#{@path}.lock", File::RDWR | File::CREAT, 0o600) do |lock|
             unless lock.flock(File::LOCK_EX | File::LOCK_NB)
-              raise AmiExport::Pending, "An export for #{@source_id} is active in this project."
+              raise AmiExportErrors::Pending, "An export for #{@source_id} is active in this project."
             end
 
             @record = File.exist?(@path) ? JSON.parse(File.read(@path)) : nil

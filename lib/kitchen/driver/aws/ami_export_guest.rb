@@ -5,6 +5,8 @@ require "shellwords" unless defined?(Shellwords)
 require "timeout" unless defined?(Timeout)
 require "kitchen/state_file"
 
+require_relative "ami_export_errors"
+
 module Kitchen
   module Driver
     class Aws
@@ -63,40 +65,18 @@ module Kitchen
 
         def validate_config
           unless @instance.transport.name.casecmp?("ssh") && !@state[:password] && !@instance.transport[:password]
-            raise AmiExport::Failed, "AMI export requires the SSH transport with key authentication."
+            raise AmiExportErrors::Failed, "AMI export requires the SSH transport with key authentication."
           end
 
           if @driver[:use_ssm_session_manager]
-            raise AmiExport::Failed, "AMI export requires SSH access to the disposable copy without a Systems Manager instance profile."
+            raise AmiExportErrors::Failed, "AMI export requires SSH access to the disposable copy without a Systems Manager instance profile."
           end
         end
 
         def validate_running_source(source, timeout)
           Timeout.timeout(timeout) { connect(source) { |connection| connection.execute(shell(PROBE)) } }
         rescue Kitchen::Transport::TransportFailed
-          raise AmiExport::Failed, "AMI export requires Linux, the EC2 cloud-init datasource with identity reset support, and passwordless sudo."
-        end
-
-        # Normalises declarative guest cleanup for execution and journal recovery.
-        #
-        # @param options [Hash] packages and paths to remove from the copy
-        # @return [Hash] validated cleanup options
-        def cleanup_options(options)
-          unless options.is_a?(Hash) && (options.keys.map(&:to_s) - %w{packages paths}).empty?
-            raise AmiExport::Failed, "driver.ami_export.cleanup must be a mapping of packages and paths."
-          end
-
-          options = options.transform_keys(&:to_s)
-          packages = options.fetch("packages", [])
-          paths = options.fetch("paths", [])
-          unless packages.is_a?(Array) && packages.all? { |package| package.is_a?(String) && package.match?(/\A[a-zA-Z0-9][a-zA-Z0-9+._-]*\z/) }
-            raise AmiExport::Failed, "AMI export cleanup packages must be a list of package names."
-          end
-          unless paths.is_a?(Array) && paths.all? { |path| valid_cleanup_path?(path) }
-            raise AmiExport::Failed, "AMI export cleanup paths must be absolute guest paths below a top-level directory."
-          end
-
-          { "packages" => packages.uniq, "paths" => paths.uniq }
+          raise AmiExportErrors::Failed, "AMI export requires Linux, the EC2 cloud-init datasource with identity reset support, and passwordless sudo."
         end
 
         # Removes temporary build material and resets identity on the copy.
@@ -126,7 +106,7 @@ module Kitchen
           state_file = Kitchen::StateFile.new(@kitchen_root, @instance.name)
           persisted = state_file.read
           unless persisted[:server_id] == source.instance_id
-            raise AmiExport::Pending, "The Kitchen state no longer refers to the original source."
+            raise AmiExportErrors::Pending, "The Kitchen state no longer refers to the original source."
           end
 
           if persisted[:hostname] != new_state[:hostname]
@@ -171,13 +151,6 @@ module Kitchen
           SH
         end
 
-        def valid_cleanup_path?(path)
-          return false unless path.is_a?(String) && path.match?(%r{\A/[^[:cntrl:]]+\z})
-
-          components = path.split("/").reject(&:empty?)
-          components.length >= 2 && !components.intersect?(%w{. ..})
-        end
-
         def shell(code)
           "/bin/sh -c #{Shellwords.escape(code)}"
         end
@@ -185,7 +158,7 @@ module Kitchen
         def connection_state(server)
           host = address(server)
           unless host
-            raise AmiExport::Pending, "EC2 has yet to assign the selected SSH address to #{server.instance_id}."
+            raise AmiExportErrors::Pending, "EC2 has yet to assign the selected SSH address to #{server.instance_id}."
           end
 
           state = @state.merge(hostname: host, server_id: server.instance_id)

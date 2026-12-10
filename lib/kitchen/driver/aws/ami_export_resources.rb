@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 # SPDX-License-Identifier: Apache-2.0
 
+require_relative "ami_export_errors"
+
 module Kitchen
   module Driver
     class Aws
@@ -11,6 +13,12 @@ module Kitchen
           InstanceLimitExceeded VcpuLimitExceeded InvalidGroupNotFound InvalidSubnetIDNotFound
           InvalidParameterValue InvalidParameterCombination UnauthorizedOperation
         }.freeze
+
+        def self.validate_sdk!
+          unless ::Aws::EC2::Types::Image.members.include?(:source_instance_id)
+            raise AmiExportErrors::Failed, "AMI export needs an AWS SDK that reports the source instance of an AMI."
+          end
+        end
 
         def initialize(driver, client, journal, source_id:, account:, ownership_tags:, description:, associate_public_ip:, deadline:, poll_interval:)
           @driver = driver
@@ -78,7 +86,7 @@ module Kitchen
             ensure_image_state!(image)
             snapshot = tagged_snapshots(:source_copy).find { |item| item.volume_id == record["source_volume"] }
             if snapshot&.state == "error"
-              raise AmiExport::Failed, "Source snapshot #{snapshot.snapshot_id} failed."
+              raise AmiExportErrors::Failed, "Source snapshot #{snapshot.snapshot_id} failed."
             end
 
             if image && snapshot && %w{pending completed}.include?(snapshot.state)
@@ -106,7 +114,7 @@ module Kitchen
               # A missing copy after submission does not prove CreateImage failed.
               copy = prepared_copy(uncertain_capture: record["artifact_id_requested"])
               unless copy.state.name == "stopped"
-                raise AmiExport::Pending, "The prepared copy must remain stopped for capture. Reconcile any pending image request."
+                raise AmiExportErrors::Pending, "The prepared copy must remain stopped for capture. Reconcile any pending image request."
               end
             end
           end
@@ -116,18 +124,18 @@ module Kitchen
           reservation = @client.describe_instances(instance_ids: [@source_id]).reservations.first
           source = reservation&.instances&.first
           unless source && %w{running stopped pending stopping}.include?(source.state.name)
-            raise AmiExport::Failed, "EC2 source #{@source_id} is missing or has been terminated."
+            raise AmiExportErrors::Failed, "EC2 source #{@source_id} is missing or has been terminated."
           end
 
           [source, reservation.owner_id]
         rescue ::Aws::EC2::Errors::InvalidInstanceIDNotFound
-          raise AmiExport::Failed, "EC2 source #{@source_id} is missing in #{@region}."
+          raise AmiExportErrors::Failed, "EC2 source #{@source_id} is missing in #{@region}."
         end
 
         def validate_source(source)
           image = @client.describe_images(image_ids: [source.image_id]).images.first
           unless image && source.platform != "windows" && source.virtualization_type == "hvm"
-            raise AmiExport::Failed, "AMI export requires an HVM instance with a visible source AMI and an SSH-compatible guest."
+            raise AmiExportErrors::Failed, "AMI export requires an HVM instance with a visible source AMI and an SSH-compatible guest."
           end
 
           mapping = source.block_device_mappings.first
@@ -136,14 +144,14 @@ module Kitchen
               mapping.device_name == source.root_device_name && mapping.ebs&.volume_id &&
               image.block_device_mappings.all? { |device| device.device_name == image.root_device_name || device.virtual_name&.match?(/\Aephemeral[0-9]+\z/) } &&
               type && !type.instance_storage_supported
-            raise AmiExport::Failed, "AMI export requires one EBS root disk and no additional disks or instance store."
+            raise AmiExportErrors::Failed, "AMI export requires one EBS root disk and no additional disks or instance store."
           end
 
           unless %w{running stopped}.include?(source.state.name) &&
               !source.instance_lifecycle && source.placement.tenancy == "default" &&
               source.subnet_id && source.network_interfaces.length == 1 &&
               !source.security_groups.empty?
-            raise AmiExport::Failed, "AMI export requires a running or stopped on-demand VPC instance with default tenancy and one network interface."
+            raise AmiExportErrors::Failed, "AMI export requires a running or stopped on-demand VPC instance with default tenancy and one network interface."
           end
 
           mapping.ebs
@@ -152,7 +160,7 @@ module Kitchen
         def check_source_disk!(source, owner)
           if owner != record["owner"] || source.block_device_mappings.length != 1 ||
               source.block_device_mappings.first.ebs&.volume_id != record["source_volume"]
-            raise AmiExport::Failed, "The source account or disk layout changed during export."
+            raise AmiExportErrors::Failed, "The source account or disk layout changed during export."
           end
         end
 
@@ -171,7 +179,7 @@ module Kitchen
           end
 
           unless tagged?(pair, :lock)
-            raise AmiExport::Pending, "EC2 source lock #{lock_name} belongs to another export."
+            raise AmiExportErrors::Pending, "EC2 source lock #{lock_name} belongs to another export."
           end
 
           pair
@@ -186,7 +194,7 @@ module Kitchen
         end
 
         def check_name!(name)
-          raise AmiExport::Failed, "AMI name #{name} already belongs to an existing image." if find_image(name)
+          raise AmiExportErrors::Failed, "AMI name #{name} already belongs to an existing image." if find_image(name)
         end
 
         def stop_instance(id, status)
@@ -204,7 +212,7 @@ module Kitchen
             server = instance_data(id)
             @journal.last_observed = "#{id} #{server&.state&.name || "not visible"}"
             if server && %w{shutting-down terminated}.include?(server.state.name) && state != "terminated"
-              raise AmiExport::Failed, "Instance #{id} is #{server.state.name}."
+              raise AmiExportErrors::Failed, "Instance #{id} is #{server.state.name}."
             end
 
             server if server&.state&.name == state
@@ -214,7 +222,7 @@ module Kitchen
         def confirmed_artifact
           image = resolve_image(record["name"], record["copy_id"], :artifact, "artifact_id")
           unless ready_image?(image)
-            raise AmiExport::Pending, "The recorded artifact is no longer visible as a private, available AMI."
+            raise AmiExportErrors::Pending, "The recorded artifact is no longer visible as a private, available AMI."
           end
 
           image
@@ -239,7 +247,7 @@ module Kitchen
               wait_for_instance(copy.instance_id, "terminated")
             end
           elsif !record["copy_id"]
-            raise AmiExport::Pending, "The preparation launch outcome is still unknown."
+            raise AmiExportErrors::Pending, "The preparation launch outcome is still unknown."
           end
 
           poll("preparation volumes to be deleted") do
@@ -277,7 +285,7 @@ module Kitchen
           image = resolve_image(record["name"], record["copy_id"], :artifact, "artifact_id")
           if image
             unless FAILED_IMAGE_STATES.include?(image.state) && !image.public
-              raise AmiExport::Pending, "The failed artifact has changed in EC2. Check its state before retrying cleanup."
+              raise AmiExportErrors::Pending, "The failed artifact has changed in EC2. Check its state before retrying cleanup."
             end
 
             @client.deregister_image(image_id: image.image_id)
@@ -298,7 +306,7 @@ module Kitchen
 
         def remaining
           time = @deadline - Process.clock_gettime(Process::CLOCK_MONOTONIC)
-          raise AmiExport::Pending, "AMI export timed out." unless time > 0
+          raise AmiExportErrors::Pending, "AMI export timed out." unless time > 0
 
           time
         end
@@ -311,7 +319,7 @@ module Kitchen
 
           if image.owner_id != record["owner"] || image.source_instance_id != instance_id ||
               !tagged?(image, role) || (record[field] && record[field] != image.image_id)
-            raise AmiExport::Failed, "AMI name #{name} is occupied by an unrelated image."
+            raise AmiExportErrors::Failed, "AMI name #{name} is occupied by an unrelated image."
           end
 
           @journal.save(field => image.image_id) unless record[field]
@@ -349,7 +357,7 @@ module Kitchen
 
         def dry_run(action, **options)
           @client.public_send(action, **options, dry_run: true)
-          raise AmiExport::Failed, "EC2 did not confirm the #{action} dry run."
+          raise AmiExportErrors::Failed, "EC2 did not confirm the #{action} dry run."
         rescue ::Aws::EC2::Errors::DryRunOperation
           nil
         end
@@ -371,10 +379,10 @@ module Kitchen
         def prepared_copy(uncertain_capture: false)
           id = record.fetch("copy_id")
           copy = instance_data(id, missing: uncertain_capture ? :ignore : :fail)
-          raise AmiExport::Pending, "The prepared instance #{id} is not visible yet." unless copy
+          raise AmiExportErrors::Pending, "The prepared instance #{id} is not visible yet." unless copy
 
           if !uncertain_capture && %w{shutting-down terminated}.include?(copy.state.name)
-            raise AmiExport::Failed, "The prepared instance #{id} is gone."
+            raise AmiExportErrors::Failed, "The prepared instance #{id} is gone."
           end
 
           verify_copy_ownership!(copy)
@@ -383,7 +391,7 @@ module Kitchen
 
         def verify_copy_ownership!(copy)
           unless tagged?(copy, :source_copy) && copy.image_id == record["capture_id"]
-            raise AmiExport::Pending, "Cannot verify ownership of the preparation instance."
+            raise AmiExportErrors::Pending, "Cannot verify ownership of the preparation instance."
           end
         end
 
@@ -399,12 +407,12 @@ module Kitchen
           raise if recovering || !REJECTED_COPY_LAUNCH_CODES.include?(error.code)
 
           @journal.save("copy_requested" => false)
-          raise AmiExport::Failed, "EC2 rejected the preparation instance launch (#{error.code})."
+          raise AmiExportErrors::Failed, "EC2 rejected the preparation instance launch (#{error.code})."
         end
 
         def copy_options(source, source_volume_id)
           volume = @client.describe_volumes(volume_ids: [source_volume_id]).volumes.first
-          raise AmiExport::Failed, "Cannot inspect the source EBS volume." unless volume
+          raise AmiExportErrors::Failed, "Cannot inspect the source EBS volume." unless volume
 
           {
             encrypted: volume.encrypted, kms_key_id: volume.kms_key_id,
@@ -459,13 +467,13 @@ module Kitchen
           return unless image
 
           @journal.last_observed = "#{image.image_id} #{image.state}"
-          raise AmiExport::Failed, "AMI #{image.image_id} is public." if image.public
+          raise AmiExportErrors::Failed, "AMI #{image.image_id} is public." if image.public
           return unless FAILED_IMAGE_STATES.include?(image.state)
 
           if image.image_id == record["artifact_id"]
             @journal.save("failed_artifact" => true)
           end
-          raise AmiExport::Failed, "AMI #{image.image_id} is #{image.state}."
+          raise AmiExportErrors::Failed, "AMI #{image.image_id} is #{image.state}."
         end
 
         def ready_image?(image)
@@ -475,7 +483,7 @@ module Kitchen
         def instance_data(id, missing: :ignore)
           @client.describe_instances(instance_ids: [id]).reservations.flat_map(&:instances).first
         rescue ::Aws::EC2::Errors::InvalidInstanceIDNotFound
-          raise AmiExport::Failed, "The prepared instance #{id} is gone." if missing == :fail
+          raise AmiExportErrors::Failed, "The prepared instance #{id} is gone." if missing == :fail
 
           nil
         end
