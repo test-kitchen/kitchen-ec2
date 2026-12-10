@@ -68,7 +68,7 @@ module Kitchen
         def ec2_instance_data
           # Support for looking up security group id and subnet id using tags.
           vpc_id = nil
-          client = ::Aws::EC2::Client.new(region: config[:region])
+          client = ec2.client
           if config[:subnet_id].nil? && config[:subnet_filter]
             filters = [config[:subnet_filter]].flatten
 

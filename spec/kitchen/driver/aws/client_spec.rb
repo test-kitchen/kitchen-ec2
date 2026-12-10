@@ -17,50 +17,40 @@ RSpec.describe Kitchen::Driver::Aws::Client do
   subject(:wrapper) { described_class.new("us-west-2") }
 
   describe "#initialize" do
-    # The wrapper does not hold connection settings itself -- it pushes them
-    # into the SDK's process-wide config and lets the SDK build clients from
-    # that. Every example here therefore asserts on `Aws.config`.
-    it "applies the region to the SDK configuration" do
-      described_class.new("eu-central-1")
-      expect(::Aws.config[:region]).to eq("eu-central-1")
+    it "does not modify the SDK configuration" do
+      settings = ::Aws.config.dup
+
+      described_class.new("eu-central-1", "kitchen", "http://proxy.example.com:8080", 7, false)
+
+      expect(::Aws.config).to eq(settings)
     end
 
-    it "defaults to the default shared credentials profile" do
-      described_class.new("us-west-2")
-      expect(::Aws.config[:profile]).to eq("default")
+    it "keeps separate connection settings when wrappers are used out of order" do
+      first = described_class.new("eu-west-2", "first", "http://proxy.example.com:8080", 7, false)
+      second = described_class.new("us-east-1", "second")
+      second_config = second.client.config
+      first_config = first.client.config
+
+      expect(first_config.region).to eq("eu-west-2")
+      expect(first_config.profile).to eq("first")
+      expect(first_config.http_proxy.to_s).to eq("http://proxy.example.com:8080")
+      expect(first_config.retry_limit).to eq(7)
+      expect(first_config.ssl_verify_peer).to be(false)
+      expect(second_config.region).to eq("us-east-1")
+      expect(second_config.profile).to eq("second")
+      expect(second_config.http_proxy).to be_nil
+      expect(second_config.ssl_verify_peer).to be(true)
     end
 
-    it "applies an explicit profile" do
-      described_class.new("us-west-2", "kitchen")
-      expect(::Aws.config[:profile]).to eq("kitchen")
+    it "uses the default profile when none is passed" do
+      expect(wrapper.client.config.profile).to eq("default")
     end
 
-    it "applies an HTTP proxy" do
-      described_class.new("us-west-2", "default", "http://proxy.example.com:8080")
-      expect(::Aws.config[:http_proxy]).to eq("http://proxy.example.com:8080")
-    end
+    it "inherits the SDK retry limit when no override is given" do
+      ::Aws.config[:retry_limit] = 9
+      described_class.new("us-west-2", "kitchen", nil, 7).client
 
-    it "enables peer verification by default" do
-      described_class.new("us-west-2")
-      expect(::Aws.config[:ssl_verify_peer]).to be(true)
-    end
-
-    it "applies an explicit ssl_verify_peer setting" do
-      described_class.new("us-west-2", "default", nil, nil, false)
-      expect(::Aws.config[:ssl_verify_peer]).to be(false)
-    end
-
-    it "applies a retry limit when one is given" do
-      described_class.new("us-west-2", "default", nil, 7)
-      expect(::Aws.config[:retry_limit]).to eq(7)
-    end
-
-    # A nil retry limit must not overwrite the SDK's own default, so it is
-    # omitted from the config update rather than written as nil.
-    it "leaves the SDK's retry limit alone when none is given" do
-      ::Aws.config.delete(:retry_limit)
-      described_class.new("us-west-2", "default", nil, nil)
-      expect(::Aws.config).not_to have_key(:retry_limit)
+      expect(wrapper.client.config.retry_limit).to eq(9)
     end
   end
 
@@ -74,9 +64,40 @@ RSpec.describe Kitchen::Driver::Aws::Client do
     end
   end
 
+  describe "#service_client" do
+    it "reuses the EC2 session and connection settings after the SDK defaults change" do
+      credentials = ::Aws::Credentials.new("key", "secret", "token")
+      ec2_client = ::Aws::EC2::Client.new(
+        region: "eu-west-2", credentials: credentials, stub_responses: true,
+        http_proxy: "http://proxy.example.com:8080", ssl_verify_peer: false,
+        ssl_ca_bundle: "/example/ca.pem", retry_limit: 7, retry_mode: "standard", max_attempts: 4
+      )
+      allow(wrapper).to receive(:client).and_return(ec2_client)
+      ::Aws.config.update(region: "us-east-1", credentials: ::Aws::Credentials.new("other", "other"))
+
+      service_config = wrapper.service_client(::Aws::STS::Client).config
+      expect(service_config.credentials).to equal(credentials)
+      expect(service_config.region).to eq("eu-west-2")
+      expect(service_config.http_proxy).to eq(ec2_client.config.http_proxy)
+      expect(service_config.ssl_verify_peer).to be(false)
+      expect(service_config.ssl_ca_bundle).to eq("/example/ca.pem")
+      expect(service_config.retry_limit).to eq(7)
+      expect(service_config.retry_mode).to eq("standard")
+      expect(service_config.max_attempts).to eq(4)
+      expect(service_config.stub_responses).to be(true)
+    end
+  end
+
   describe "#resource" do
     it "returns an EC2 resource" do
       expect(wrapper.resource).to be_an(::Aws::EC2::Resource)
+    end
+
+    it "uses the same EC2 client for resource calls and raw requests" do
+      ec2_client = wrapper.client
+      ::Aws.config.update(region: "eu-central-1")
+
+      expect(wrapper.resource.client).to equal(ec2_client)
     end
 
     it "memoizes the resource" do

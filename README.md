@@ -499,6 +499,155 @@ verifier:
 
 No driver configuration changes are needed.
 
+## Export a provisioned instance as a private AMI
+
+Use `kitchen publish INSTANCE` after verifying an instance, or
+`kitchen build INSTANCE` to recreate, verify, publish, and clean up in one
+command. With Test Kitchen 4.2.1, use `kitchen package INSTANCE` to export a
+provisioned instance.
+
+Use a Linux HVM instance with the EC2 cloud-init datasource, support for
+cloud-init identity reset, and an SSH key login with passwordless sudo. The
+instance must be on-demand with default tenancy, one EBS root disk, one VPC
+network interface, and no instance store.
+
+```yaml
+driver:
+  name: ec2
+  ami_export:
+    name: app-image-v1
+    description: Application release image
+    timeout: 1800
+```
+
+Choose the source through the driver's usual platform search, `image_search`,
+or `image_id`. The standard platform searches use their publisher filters
+for Ubuntu, Amazon Linux, RHEL and other supported platforms. Export reads the
+AMI of the actual instance. STS and Inspector use the same AWS session as
+EC2, including the driver's AWS profile, Region and connection settings.
+
+Set an explicit AMI name that is unused in the account and Region.
+`description` is optional EC2 metadata and may be up to 255 characters.
+The copy uses the source subnet, security groups and existing on-disk SSH
+access. It
+launches without source user data or an instance profile. Keep the source
+reachable over SSH so Kitchen can check it after a restart. You can connect
+through an EC2 Instance Connect Endpoint. Session Manager transport requires
+an instance profile on the copy and is unsupported for AMI export.
+
+Kitchen verifies that the SSH session reached the disposable copy before it
+changes the guest. It removes standard OpenSSH authorisation files under
+`/home` and `/root` and host keys under `/etc/ssh`, resets machine identity,
+and cleans cloud-init's instance state. The base image must regenerate host
+keys and install the supplied launch key on first boot. Use
+`cleanup` to remove build-only packages and files from the copy. The exporter
+detects the guest's package manager before sending its cleanup command. It
+supports dpkg (Debian and Ubuntu), RPM
+(including Amazon Linux, Fedora, RHEL and SUSE), APK (Alpine), and pacman
+(Arch). The Linux guest still needs to meet the AMI export requirements above.
+
+```yaml
+driver:
+  name: ec2
+  ami_export:
+    name: app-image-v1
+    cleanup:
+      packages: [cinc]
+      paths:
+        - /var/tmp/kitchen-build
+        - /etc/cinc
+```
+
+Package and path lists default to empty. Use package names as recorded by the
+guest's package manager. APK also removes dependencies that are no longer
+needed. Keep runtime packages and files out of these lists. Include any
+additional build credentials and files your project creates, and verify the
+application on a fresh instance from the published AMI.
+Use a new AMI name when changing cleanup for an image that already exists.
+
+Kitchen tags the resources it creates so it can identify them during retries
+and cleanup. Override any of these defaults under `ownership_tags` to match
+your account's tag conventions and IAM policy. Tag keys and role values
+must be distinct within their respective groups and cannot contain wildcard
+characters.
+
+```yaml
+driver:
+  name: ec2
+  ami_export:
+    name: app-image-v1
+    ownership_tags:
+      export_id_key: "test-kitchen:export-id"
+      role_key: "test-kitchen:export-role"
+      artifact: artifact
+      source_copy: source-copy
+      lock: lock
+```
+
+The driver shuts the prepared copy down before taking its image. It restarts
+a running source once EC2 has started its root snapshot and leaves a stopped
+source stopped.
+
+The export identity needs EC2 describes for instances, instance types,
+subnets, images, snapshots, volumes and key pairs. Allow `StopInstances`
+and `StartInstances` for source restoration, `RunInstances` and
+`TerminateInstances` for the copy, and `CreateImage`, `CreateTags`,
+`DeregisterImage`, `DeleteSnapshot`, and `DeleteVolume` for image creation
+and copy cleanup. The export also creates and deletes a uniquely named EC2
+key pair as an account-and-Region source lock. Its private key is discarded.
+The caller identity is checked with STS. If the root disk is encrypted, the
+same KMS key must permit the snapshot, copy volume and launch operations,
+including any grant required by EBS. The permissions needed to boot a fresh
+instance apply independently to the consumer.
+
+Kitchen prints the AMI ID and an `aws ec2 describe-images` command when EC2
+acknowledges the image. It waits for availability and cleanup before reporting
+the AMI ready. Use the exact ID as `driver.image_id` with a fresh EC2 key pair.
+Set `transport.username` explicitly if the custom AMI name does not identify
+the actual platform.
+The AMI and its backing snapshot remain in the account after destroying the
+source. Retire the image through EC2 and remove backing snapshots after
+checking whether another AMI still uses them.
+
+After an interruption or timeout, run the same export with the same name,
+description, ownership tags and cleanup settings. If an older export is still waiting for
+guest preparation, use the driver version that started it to recover it.
+Keep the export journal under
+`.kitchen/ec2-exports/` alongside the project. If an export failed
+definitively, request another attempt with a new name. Keep the journal
+while recovery is pending. It identifies the resources that Kitchen can
+safely reconcile and the source lock it can release.
+
+## Scan a published AMI with Amazon Inspector
+
+Enable the post-publish hook under `driver.ami_export`. The setting defaults
+to `false`. It applies to `kitchen publish` and the publish step in
+`kitchen build` on Test Kitchen versions that provide those commands.
+
+```yaml
+driver:
+  name: ec2
+  ami_export:
+    name: app-image-v1
+    inspector_scan: true
+```
+
+Kitchen starts one on-demand scan of the finished private AMI and waits up to
+30 minutes for it to succeed. On success it reports the scan ID and how to
+open the findings. Finding severity is for the caller to evaluate before
+sharing the AMI. A failed or incomplete scan fails the publish command and
+leaves the private AMI available for investigation. Keep the export journal
+and retry the same publish to resume an in-progress scan without requesting
+another one. Amazon Inspector charges per scan.
+
+The AWS identity used by the driver needs `inspector2:StartOnDemandScan`
+and `inspector2:GetOnDemandScanStatus`. The start API also checks
+`iam:CreateServiceLinkedRole` for `ami.inspector2.amazonaws.com`, including
+when the AMI Inspector service-linked role already exists. Use
+`ec2:GetImageFindings` to read findings.
+The AMI and its backing snapshots must be owned by the caller's account.
+See [Amazon Inspector on-demand AMI scans](https://docs.aws.amazon.com/inspector/latest/user/machine-image-on-demand.html).
+
 ## Contributing
 
 Bug reports and pull requests are welcome on [GitHub](https://github.com/test-kitchen/kitchen-ec2). See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, how to run the tests, and the release process.
