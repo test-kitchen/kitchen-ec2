@@ -13,16 +13,21 @@ module Kitchen
       class AmiExportGuest
         PROBE = <<~'SH'
           set -eu
-          . /etc/os-release
-          test "$ID" = ubuntu
-          test "$VERSION_ID" = 24.04
+          test "$(uname -s)" = Linux
           test "$(cloud-id)" = aws
           sudo -n true
+          options=$(cloud-init clean --help)
+          for option in --logs --machine-id --seed; do
+            printf '%s\n' "$options" | grep -Fq -- "$option"
+          done
         SH
 
         RESET_IDENTITY = <<~'SH'
           set -eu
-          find /home /root \( -type f -o -type l \) \( -name authorized_keys -o -name authorized_keys2 \) -delete
+          for directory in /home /root; do
+            test -d "$directory" || continue
+            find "$directory" \( -type f -o -type l \) \( -name authorized_keys -o -name authorized_keys2 \) -exec rm -f {} +
+          done
           rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub /var/lib/dbus/machine-id
           cloud-init clean --logs --machine-id --seed
         SH
@@ -38,10 +43,15 @@ module Kitchen
           fi
           test ! -e /var/lib/cloud/instance
           test ! -L /var/lib/cloud/instance
-          host_keys=$(find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key*' -print -quit)
-          build_keys=$(find /home /root \( -type f -o -type l \) \( -name authorized_keys -o -name authorized_keys2 \) -print -quit)
-          test -z "$host_keys"
-          test -z "$build_keys"
+          for key in /etc/ssh/ssh_host_*_key*; do
+            test ! -e "$key"
+            test ! -L "$key"
+          done
+          for directory in /home /root; do
+            test -d "$directory" || continue
+            build_keys=$(find "$directory" \( -type f -o -type l \) \( -name authorized_keys -o -name authorized_keys2 \) -print)
+            test -z "$build_keys"
+          done
         SH
 
         def initialize(driver, instance, kitchen_root, state)
@@ -64,7 +74,7 @@ module Kitchen
         def validate_running_source(source, timeout)
           Timeout.timeout(timeout) { connect(source) { |connection| connection.execute(shell(PROBE)) } }
         rescue Kitchen::Transport::TransportFailed
-          raise AmiExport::Failed, "The source must be Ubuntu 24.04 with the EC2 cloud-init datasource and passwordless sudo."
+          raise AmiExport::Failed, "AMI export requires Linux, the EC2 cloud-init datasource with identity reset support, and passwordless sudo."
         end
 
         # Normalises declarative guest cleanup for execution and journal recovery.
@@ -79,8 +89,8 @@ module Kitchen
           options = options.transform_keys(&:to_s)
           packages = options.fetch("packages", [])
           paths = options.fetch("paths", [])
-          unless packages.is_a?(Array) && packages.all? { |package| package.is_a?(String) && package.match?(/\A[a-z0-9][a-z0-9+.-]*\z/) }
-            raise AmiExport::Failed, "AMI export cleanup packages must be a list of Debian package names."
+          unless packages.is_a?(Array) && packages.all? { |package| package.is_a?(String) && package.match?(/\A[a-zA-Z0-9][a-zA-Z0-9+._-]*\z/) }
+            raise AmiExport::Failed, "AMI export cleanup packages must be a list of package names."
           end
           unless paths.is_a?(Array) && paths.all? { |path| valid_cleanup_path?(path) }
             raise AmiExport::Failed, "AMI export cleanup paths must be absolute guest paths below a top-level directory."
@@ -103,7 +113,7 @@ module Kitchen
               connection.execute("test \"$(cloud-init query instance_id)\" = #{Shellwords.escape(copy.instance_id)}")
               packages = cleanup.fetch("packages")
               paths = cleanup.fetch("paths")
-              connection.execute("sudo -n dpkg --purge #{Shellwords.join(packages)}") unless packages.empty?
+              connection.execute("sudo -n #{shell(package_cleanup(packages))}") unless packages.empty?
               connection.execute("sudo -n rm -rf -- #{Shellwords.join(paths)}") unless paths.empty?
               connection.execute("sudo -n #{shell(RESET_IDENTITY)}")
               connection.execute("sudo -n #{shell(CHECK_PREPARED)}")
@@ -136,6 +146,30 @@ module Kitchen
         end
 
         private
+
+        def package_cleanup(packages)
+          names = Shellwords.join(packages)
+          <<~SH
+            set -eu
+            if command -v dpkg >/dev/null && test -s /var/lib/dpkg/status; then
+              dpkg --purge #{names}
+            elif command -v rpm >/dev/null; then
+              rpm -qa >/dev/null
+              set --
+              for package in #{names}; do
+                if rpm -q "$package" >/dev/null; then
+                  set -- "$@" "$package"
+                fi
+              done
+              if [ "$#" -gt 0 ]; then
+                rpm -e "$@"
+              fi
+            else
+              echo "AMI cleanup requires a dpkg or RPM package database." >&2
+              exit 1
+            fi
+          SH
+        end
 
         def valid_cleanup_path?(path)
           return false unless path.is_a?(String) && path.match?(%r{\A/[^[:cntrl:]]+\z})

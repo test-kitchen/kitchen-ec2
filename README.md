@@ -443,37 +443,42 @@ Use `kitchen publish INSTANCE` after verifying an instance, or
 command. With Test Kitchen 4.2.1, use `kitchen package INSTANCE` to export a
 provisioned instance.
 
-Export supports Canonical Ubuntu Server 24.04 LTS in the commercial AWS
-partition, one EBS root disk, and SSH key authentication with passwordless
-sudo. Use an on-demand VPC instance with default tenancy, one network
-interface, and no instance store.
+Use a Linux HVM instance with the EC2 cloud-init datasource, support for
+cloud-init identity reset, and an SSH key login with passwordless sudo. The
+instance must be on-demand with default tenancy, one EBS root disk, one VPC
+network interface, and no instance store.
 
 ```yaml
 driver:
   name: ec2
   ami_export:
-    name: app-ubuntu-24.04-v1
+    name: app-image-v1
+    description: Application release image
     timeout: 1800
 ```
 
-Set an explicit AMI name that is unused in the account and Region. The copy
-uses the source subnet, security groups and existing on-disk SSH access. It
+Set an explicit AMI name that is unused in the account and Region.
+`description` is optional EC2 metadata and may be up to 255 characters.
+The copy uses the source subnet, security groups and existing on-disk SSH
+access. It
 launches without source user data or an instance profile. Keep the source
 reachable over SSH so Kitchen can check it after a restart. You can connect
 through an EC2 Instance Connect Endpoint. Session Manager transport requires
 an instance profile on the copy and is unsupported for AMI export.
 
 Kitchen verifies that the SSH session reached the disposable copy before it
-changes the guest. It removes the standard Ubuntu authorised keys and SSH host
-keys, resets machine identity, and cleans cloud-init's instance state. Use
-`cleanup` to purge build-only Debian packages and remove build files from
-explicit paths on the copy:
+changes the guest. It removes standard OpenSSH authorisation files under
+`/home` and `/root` and host keys under `/etc/ssh`, resets machine identity,
+and cleans cloud-init's instance state. The base image must regenerate host
+keys and install the supplied launch key on first boot. Use
+`cleanup` to remove build-only packages and files from the copy. Package
+cleanup uses the guest's dpkg or RPM package database:
 
 ```yaml
 driver:
   name: ec2
   ami_export:
-    name: app-ubuntu-24.04-v1
+    name: app-image-v1
     cleanup:
       packages: [cinc]
       paths:
@@ -496,7 +501,7 @@ characters.
 driver:
   name: ec2
   ami_export:
-    name: app-ubuntu-24.04-v1
+    name: app-image-v1
     ownership_tags:
       export_id_key: "test-kitchen:export-id"
       role_key: "test-kitchen:export-role"
@@ -524,12 +529,14 @@ instance apply independently to the consumer.
 Kitchen prints the AMI ID and an `aws ec2 describe-images` command when EC2
 acknowledges the image. It waits for availability and cleanup before reporting
 the AMI ready. Use the exact ID as `driver.image_id` with a fresh EC2 key pair.
+Set `transport.username` explicitly if the custom AMI name does not identify
+the actual platform.
 The AMI and its backing snapshot remain in the account after destroying the
 source. Retire the image through EC2 and remove backing snapshots after
 checking whether another AMI still uses them.
 
 After an interruption or timeout, run the same export with the same name,
-ownership tags and cleanup settings. If an older export is still waiting for
+description, ownership tags and cleanup settings. If an older export is still waiting for
 guest preparation, use the driver version that started it to recover it.
 Keep the export journal under
 `.kitchen/ec2-exports/` alongside the project. If an export failed
@@ -547,7 +554,7 @@ to `false`. It applies to `kitchen publish` and the publish step in
 driver:
   name: ec2
   ami_export:
-    name: app-ubuntu-24.04-v1
+    name: app-image-v1
     inspector_scan: true
 ```
 

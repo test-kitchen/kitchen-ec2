@@ -12,13 +12,13 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   let(:copy) { "i-5678" }
   let(:capture) { "ami-1234" }
   let(:artifact) { "ami-5678" }
-  let(:identity_reset) { /cloud-init.*clean/ }
+  let(:identity_reset) { /authorized_keys.*-exec/ }
   let(:name) { "provisioned-image" }
   let(:base) { "ami-0001" }
-  let(:official_image) do
+  let(:base_image) do
     {
-      owner_id: "099720109477",
-      name: "ubuntu/images/hvm-ssd-gp3/ubuntu-noble-24.04-amd64-server-20261201",
+      owner_id: "210987654321",
+      name: "internal-golden-image-v2",
       image_id: base,
       root_device_name: "/dev/sda1",
       block_device_mappings: [
@@ -79,7 +79,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     end)
     client.stub_responses(:describe_images, ->(context) do
       filters = context.params[:filters]
-      image = filters ? @images[filters.first[:values].first] : official_image
+      image = filters ? @images[filters.first[:values].first] : base_image
       image = nil if @hide_artifact && image&.fetch(:image_id) == artifact
       { images: [image].compact }
     end)
@@ -188,9 +188,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(launch).not_to have_key(:key_name)
     expect(launch).not_to have_key(:iam_instance_profile)
 
-    image = Aws::EC2::Types::Image.new(**@images.fetch(name).merge(name: "CentOS-8-clone"))
-    allow(driver).to receive(:image).and_return(image)
-    expect(driver.actual_platform.username).to eq("ubuntu")
+    expect(@images.fetch(name)[:description]).to be_nil
     generator = Kitchen::Driver::Aws::InstanceGenerator.new(config.merge(image_id: artifact, user_data: nil), driver.ec2, instance.logger)
     expect(generator.ec2_instance_data[:image_id]).to eq(artifact)
 
@@ -286,11 +284,69 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
 
     expect(driver.package(state)).to eq(artifact)
     identity_check = commands.index { |command| command.include?("cloud-init query instance_id") }
-    remove_packages = commands.index("sudo -n dpkg --purge cinc chef")
+    remove_packages = commands.index { |command| command.include?("dpkg") && command.include?("cinc") }
     remove_paths = commands.index("sudo -n rm -rf -- /var/tmp/kitchen\\ build /etc/chef")
     reset = commands.index { |command| identity_reset.match?(command) }
     expect([identity_check, remove_packages, remove_paths, reset]).to eq((identity_check..reset).to_a)
     expect(connection).not_to have_received(:upload)
+  end
+
+  it "uses the configured description only as metadata on the published image" do
+    config[:ami_export][:description] = "Test Kitchen export of Ubuntu 24.04 LTS"
+
+    expect(driver.package(state)).to eq(artifact)
+    published = @images.fetch(name)
+    expect(published[:description]).to eq(config[:ami_export][:description])
+    source_request = @writes.find { |operation, params| operation == :create_image && params[:instance_id] == source }
+    expect(source_request.last[:description]).to eq("Test Kitchen temporary source copy")
+
+    allow(driver).to receive(:image).and_return(Aws::EC2::Types::Image.new(**published))
+    expect(driver.actual_platform).to be_nil
+  end
+
+  it "requires a new AMI name to change a published description" do
+    config[:ami_export][:description] = "First description"
+    expect(driver.package(state)).to eq(artifact)
+    config[:ami_export][:description] = "Second description"
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /different description.*new AMI name/)
+    expect(@images.fetch(name)[:description]).to eq("First description")
+  end
+
+  it "rejects an oversized description before making cloud changes" do
+    config[:ami_export][:description] = "x" * 256
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /description.*255/)
+    expect(client.api_requests).to be_empty
+  end
+
+  it "rejects a source instance owned by another AWS account" do
+    client.stub_responses(:describe_instances, reservations: [
+      { owner_id: base_image[:owner_id], instances: [server_data(source)] },
+    ])
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /different AWS account/)
+    expect(@writes).to be_empty
+  end
+
+  it "uses RPM to batch-remove requested packages present in the package database" do
+    rpm = File.join(@root, "rpm")
+    File.write(rpm, <<~'SH')
+      #!/bin/sh
+      case "$1" in
+        -qa) exit 0 ;;
+        -q) test "$2" != absent ;;
+        -e) shift; printf '%s\n' "$@" ;;
+        *) exit 2 ;;
+      esac
+    SH
+    File.chmod(0o700, rpm)
+    guest = Kitchen::Driver::Aws::AmiExportGuest.allocate
+    command = guest.send(:package_cleanup, %w{first absent second})
+
+    stdout, stderr, status = Open3.capture3({ "PATH" => @root }, "/bin/sh", "-c", command)
+    expect(status.success?).to be(true), stderr
+    expect(stdout.lines.map(&:chomp)).to eq(%w{first second})
   end
 
   it "uses configured ownership tags throughout export and cleanup" do
@@ -384,6 +440,15 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(@writes.map(&:first)).not_to include(:start_instances)
     expect(@writes.select { |operation, _| operation == :stop_instances }.map(&:last))
       .to eq([{ instance_ids: [copy] }])
+  end
+
+  it "leaves the source running if required guest capabilities are absent" do
+    allow(connection).to receive(:execute).with(/uname/).and_raise(Kitchen::Transport::SshFailed, "unsupported cloud-init")
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /cloud-init datasource with identity reset support/)
+    expect(@writes.map(&:first)).not_to include(:stop_instances, :create_image, :run_instances)
+    expect(@power[source]).to eq("running")
+    expect(@key_pair).to be_nil
   end
 
   it "rejects a second disk before any cloud mutation" do
@@ -542,7 +607,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     client.stub_responses(:describe_images, ->(context) do
       image_name = context.params[:filters]&.first&.fetch(:values)&.first
       @power[copy] = "terminated" if image_name == name && @power[copy] == "stopped"
-      { images: [image_name ? @images[image_name] : official_image].compact }
+      { images: [image_name ? @images[image_name] : base_image].compact }
     end)
 
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /prepared instance .* is gone/)

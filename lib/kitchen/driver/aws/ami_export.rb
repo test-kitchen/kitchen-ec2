@@ -23,15 +23,12 @@ module Kitchen
           "source_copy" => "source-copy",
           "lock" => "lock",
         }.freeze
-        UBUNTU_DESCRIPTION = "Test Kitchen export of Ubuntu 24.04 LTS"
         FAILED_IMAGE_STATES = %w{failed error invalid deregistered}.freeze
         REJECTED_COPY_LAUNCH_CODES = %w{
           InstanceLimitExceeded VcpuLimitExceeded InvalidGroupNotFound InvalidSubnetIDNotFound
           InvalidParameterValue InvalidParameterCombination UnauthorizedOperation
         }.freeze
         POLL_INTERVAL = 5
-        # Canonical publishes official Ubuntu AMIs under this owner in the commercial partition.
-        CANONICAL = "099720109477"
 
         class Failed < Kitchen::UserError; end
         class Pending < Kitchen::UserError; end
@@ -92,6 +89,11 @@ module Kitchen
             raise Failed, "Set driver.ami_export.name to an explicit AMI name (3 to 128 letters, digits, dots, underscores or hyphens)."
           end
 
+          @description = @settings[:description]
+          if !@description.nil? && (!@description.is_a?(String) || @description.length > 255)
+            raise Failed, "driver.ami_export.description must be a string of up to 255 characters."
+          end
+
           @source_id = @state[:server_id]
           unless @source_id.is_a?(String) && @source_id.match?(/\Ai-[0-9a-f]+\z/)
             raise Failed, "The Kitchen instance has no EC2 server_id. Create and provision it before exporting."
@@ -146,6 +148,14 @@ module Kitchen
           end
 
           return if @record["phase"] == "failed"
+
+          if @description != @record["description"]
+            if @record["phase"] == "ready"
+              raise Failed, "This AMI has a different description. Use a new AMI name."
+            end
+
+            raise Pending, "Restore the original description before resuming this export."
+          end
 
           saved_cleanup = @record.fetch("cleanup") { @guest.cleanup_options({}) }
           return if @cleanup == saved_cleanup
@@ -208,7 +218,7 @@ module Kitchen
           @record = {
             "id" => id, "owner" => owner, "region" => @region, "source" => @source_id,
             "source_power" => source.state.name, "source_volume" => disk.volume_id,
-            "name" => @name, "capture_name" => capture_name,
+            "name" => @name, "description" => @description, "capture_name" => capture_name,
             "ownership_tags" => @ownership_tags, "cleanup" => @cleanup, "copy_options" => options,
             "phase" => "capture"
           }
@@ -229,10 +239,8 @@ module Kitchen
 
         def validate_source(source)
           image = @client.describe_images(image_ids: [source.image_id]).images.first
-          unless image&.owner_id == CANONICAL &&
-              image.name.match?(%r{\Aubuntu/images/[^/]+/ubuntu-noble-24\.04-(?:amd64|arm64)-server-}) &&
-              source.platform.nil? && source.virtualization_type == "hvm"
-            raise Failed, "AMI export supports Canonical Ubuntu Server 24.04 LTS HVM instances."
+          unless image && source.platform != "windows" && source.virtualization_type == "hvm"
+            raise Failed, "AMI export requires an HVM instance with a visible source AMI and an SSH-compatible guest."
           end
 
           mapping = source.block_device_mappings.first
@@ -528,9 +536,9 @@ module Kitchen
         def image_request(instance_id, name, role, export_id)
           {
             instance_id: instance_id, name: name, no_reboot: true,
-            description: role == :artifact ? UBUNTU_DESCRIPTION : "Test Kitchen temporary source copy",
+            description: role == :artifact ? @description : "Test Kitchen temporary source copy",
             tag_specifications: %w{image snapshot}.map { |type| tag_spec(type, role, export_id) }
-          }
+          }.compact
         end
 
         def submit_image(name, instance_id, role, field)

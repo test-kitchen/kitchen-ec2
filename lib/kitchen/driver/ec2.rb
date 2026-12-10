@@ -726,11 +726,7 @@ module Kitchen
       def actual_platform
         return unless image
 
-        @actual_platform ||= if image.respond_to?(:description) && image.description == Aws::AmiExport::UBUNTU_DESCRIPTION
-                               Aws::StandardPlatform.from_platform_string(self, "ubuntu-24.04-#{image.architecture}")
-                             else
-                               Aws::StandardPlatform.from_image(self, image)
-                             end
+        @actual_platform ||= Aws::StandardPlatform.from_image(self, image)
       end
 
       # The platform requested by the Test Kitchen platform name.
