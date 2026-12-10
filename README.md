@@ -459,4 +459,7 @@ on-demand scan history. It groups findings by the packages Inspector
 identifies and links to CVE records for follow-up. Use a profile
 with `ec2:DescribeImages`, `ec2:DescribeImageAttribute`,
 `ec2:GetImageFindings`, and `inspector2:ListOnDemandScans` access.
-The report uses only read APIs.
+The report uses only read APIs. Add `--json` to see the structured report,
+including any scores and timestamps Inspector returned. Inspector's AMI
+findings may list only a subset of affected packages and omit fixed versions.
+Use the linked advisories for the full remediation details.

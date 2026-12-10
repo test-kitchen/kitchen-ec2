@@ -9,7 +9,7 @@ module Kitchen
       # Reads scan data for a published AMI without starting a scan.
       class AmiReleaseStatus
         ACCESS_DENIED = %w{AccessDenied AccessDeniedException UnauthorizedOperation UnauthorizedException}.freeze
-        SEVERITIES = %w{critical high medium low informational}.freeze
+        PROVIDER = "amazon_inspector"
 
         def initialize(ec2, inspector)
           @ec2 = ec2
@@ -24,11 +24,15 @@ module Kitchen
           image = @ec2.describe_images(image_ids: [image_id]).images.first
           raise Kitchen::UserError, "AMI #{image_id} is not visible to this profile" unless image
 
-          [
-            "AMI #{image_id} · #{@ec2.config.region} · #{image.state}",
-            "Sharing: #{sharing(image)}",
-            *security(image),
-          ]
+          scan, findings = security(image)
+          {
+            artifact: {
+              id: image_id, type: "AMI", location: @ec2.config.region, status: image.state,
+              **sharing(image)
+            },
+            scan:,
+            findings:,
+          }
         rescue ::Aws::Errors::ServiceError => e
           raise Kitchen::UserError, "Could not read AMI #{image_id}: #{e.code}"
         end
@@ -36,43 +40,47 @@ module Kitchen
         private
 
         def sharing(image)
-          return "public" if image.public
+          return { visibility: "public" } if image.public
 
           grants = @ec2.describe_image_attribute(image_id: image.image_id, attribute: "launchPermission").launch_permissions
           targets = Array(grants).flat_map do |grant|
             [grant.organization_arn, grant.organizational_unit_arn, grant.user_id].compact
           end
-          targets.empty? ? "private (owner only)" : "private, shared with #{targets.uniq.sort.join(", ")}"
+          { visibility: "private", sharing_targets: targets.uniq.sort }
         rescue ::Aws::Errors::ServiceError => e
           raise unless ACCESS_DENIED.include?(e.code)
 
-          "private; launch permissions unavailable (#{e.code})"
+          { visibility: "private", sharing_error: e.code }
         end
 
         def security(image)
           latest, history_error = scan_history(image.image_id)
           scanned_at = image.scan_results&.finding_scan_date
-          case latest&.scan_status
-          when "IN_PROGRESS"
-            return ["Scan: in progress"]
-          when "FAILED"
-            return ["Scan: failed (#{latest.scan_status_reason || "reason unavailable"})"]
-          when "SUCCESSFUL"
-            if !scanned_at || (latest.started_at && scanned_at < latest.started_at)
-              return ["Scan: succeeded; EC2 findings are still pending"]
-            end
-          when nil
-            unless scanned_at
-              return [history_error ? "Scan: status unavailable (#{history_error})" : "Scan: no completed or on-demand scan recorded"]
-            end
-          else
-            return ["Scan: status unavailable"]
+          scan = {
+            provider: PROVIDER, id: latest&.scan_id, started_at: timestamp(latest&.started_at),
+            completed_at: timestamp(latest&.completed_at), findings_at: timestamp(scanned_at),
+            reason: latest&.scan_status_reason, history_error:
+          }
+          scan[:status] = case latest&.scan_status
+                          when "IN_PROGRESS" then "in_progress"
+                          when "FAILED" then "failed"
+                          when "SUCCESSFUL" then "completed"
+                          when nil
+                            if scanned_at
+                              "completed"
+                            else
+                              history_error ? "unknown" : "not_scanned"
+                            end
+                          else "unknown"
+                          end
+          return [scan, nil] unless scan[:status] == "completed"
+
+          if !scanned_at || (latest&.started_at && scanned_at < latest.started_at)
+            return [scan.merge(findings_status: "pending"), nil]
           end
 
-          finished_at = latest&.completed_at || scanned_at
-          summary = "Scan: completed #{finished_at.utc.iso8601}"
-          summary += " (on-demand history unavailable)" if history_error
-          [summary, *findings(image.image_id)]
+          rows, error = findings(image.image_id)
+          [scan.merge(findings_status: error ? "unavailable" : "available", findings_error: error), rows]
         end
 
         def scan_history(image_id)
@@ -86,52 +94,31 @@ module Kitchen
 
         def findings(image_id)
           rows = @ec2.get_image_findings(image_id:).flat_map { |page| Array(page.image_findings) }
-          return ["No findings reported."] if rows.empty?
-
-          parsed = rows.map do |row|
-            title = row.title.to_s.gsub(/[[:cntrl:]]/, " ").strip
-            cve, packages = title.split(" - ", 2)
-            group = packages&.split(",", 2)&.first&.sub(/ and \d+ more\z/, "")
-            [group || "Package unspecified", cve, packages, row]
-          end
-          groups = parsed.group_by(&:first).sort_by do |name, entries|
-            [entries.map { |entry| severity_rank(entry.last) }.min, name]
-          end
-
-          ["#{rows.size} findings across #{groups.size} package groups",
-           *groups.flat_map { |name, entries| package_group(name, entries) }]
+          [rows.map { |row| normalize_finding(row) }, nil]
         rescue ::Aws::Errors::ServiceError => e
           raise unless ACCESS_DENIED.include?(e.code)
 
-          ["Findings unavailable (#{e.code})."]
+          [nil, e.code]
         end
 
-        def package_group(name, entries)
-          available, other = entries.partition { |entry| entry.last.fix_available }
-          lines = ["", name]
-          unless available.empty?
-            packages = available.map { |entry| entry[2] }.compact.uniq
-            target = packages.empty? ? "the affected packages" : packages.join("; ")
-            lines << "  Upgrade #{target}. Check the linked advisories for fixed versions."
-            lines.concat(finding_lines(available))
-          end
-          unless other.empty?
-            lines << "  Review mitigations for these findings. Inspector reports no available fix."
-            lines.concat(finding_lines(other))
-          end
-          lines
+        def normalize_finding(row)
+          title = row.title.to_s.gsub(/[[:cntrl:]]/, " ").strip
+          identifier, packages = title.split(" - ", 2)
+          cve = identifier if identifier&.match?(/\A CVE-\d{4}-\d+ \z/x)
+          affected_packages = packages.to_s.sub(/ and \d+ more\z/, "").split(",").map(&:strip)
+          {
+            id: cve, title:, severity: row.severity_label&.downcase || "unknown",
+            score: row.score, score_source: row.score.nil? ? nil : PROVIDER,
+            first_observed_at: timestamp(row.first_observed_at), updated_at: timestamp(row.updated_at),
+            advisory_url: cve && "https://www.cve.org/CVERecord?id=#{cve}",
+            package_group: affected_packages.first, affected_packages:,
+            package_list_truncated: !!packages&.match?(/ and \d+ more\z/),
+            fix_available: row.fix_available, fixed_version: nil
+          }
         end
 
-        def finding_lines(entries)
-          entries.sort_by { |_, cve, _, row| [severity_rank(row), cve.to_s] }.map do |_, cve, _, row|
-            label = "    #{row.severity_label.to_s.upcase} #{cve}"
-            label += " · https://www.cve.org/CVERecord?id=#{cve}" if cve&.match?(/\A CVE-\d{4}-\d+ \z/x)
-            label
-          end
-        end
-
-        def severity_rank(row)
-          SEVERITIES.index(row.severity_label) || SEVERITIES.length
+        def timestamp(value)
+          value&.getutc&.iso8601(3)
         end
       end
     end
