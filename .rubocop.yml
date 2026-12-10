@@ -4,8 +4,5 @@ require:
 
 AllCops:
   TargetRubyVersion: 3.1
-  Include:
-    - "**/*.rb"
   Exclude:
     - "vendor/**/*"
-    - "spec/**/*"

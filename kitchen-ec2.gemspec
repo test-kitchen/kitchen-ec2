@@ -18,7 +18,10 @@ Gem::Specification.new do |gem|
   gem.required_ruby_version = ">= 3.1"
 
   gem.add_dependency "aws-sdk-ec2", "~> 1.0"
+  gem.add_dependency "aws-sdk-ec2instanceconnect", "~> 1.0"
   gem.add_dependency "aws-sdk-inspector2", "~> 1.88"
+  gem.add_dependency "aws-sdk-ssm", "~> 1.0"
   gem.add_dependency "retryable", ">= 2.0", "< 4.0" # 4.0 will need to be validated
-  gem.add_dependency "test-kitchen", ">= 1.4.1", "< 5"
+  gem.add_dependency "sshkey", "~> 2.0"
+  gem.add_dependency "test-kitchen", ">= 3.9.0", "< 6"
 end
