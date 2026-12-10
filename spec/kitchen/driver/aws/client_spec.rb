@@ -65,6 +65,20 @@ RSpec.describe Kitchen::Driver::Aws::Client do
     end
   end
 
+  describe "#single_attempt_client" do
+    it "keeps the resolved EC2 endpoint and identity while disabling both SDK retry modes" do
+      client = wrapper.client
+      ::Aws.config.update(region: "eu-central-1", credentials: ::Aws::Credentials.new("other", "other"))
+      settings = wrapper.single_attempt_client.config
+
+      expect(settings.endpoint).to eq(client.config.endpoint)
+      expect(settings.credentials).to equal(client.config.credentials)
+      expect(settings.retry_limit).to eq(0)
+      expect(settings.max_attempts).to eq(1)
+      expect(settings.stub_responses).to eq(client.config.stub_responses)
+    end
+  end
+
   describe "#service_client" do
     it "reuses the EC2 session and connection settings after the SDK defaults change" do
       credentials = ::Aws::Credentials.new("key", "secret", "token")

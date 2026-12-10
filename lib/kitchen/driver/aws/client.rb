@@ -93,11 +93,19 @@ module Kitchen
           @client ||= ::Aws::EC2::Client.new(**@client_options)
         end
 
+        # AllocateAddress has no idempotency token. A retry after a lost
+        # response could create another billable address.
+        def single_attempt_client
+          @single_attempt_client ||= service_client(
+            ::Aws::EC2::Client, endpoint: client.config.endpoint, retry_limit: 0, max_attempts: 1
+          )
+        end
+
         # Build a service client using the same resolved settings as EC2.
         #
         # @param service [Class] the AWS SDK service client class
         # @return [Seahorse::Client::Base] the configured service client
-        def service_client(service)
+        def service_client(service, **overrides)
           settings = client.config
           service.new(
             region: settings.region,
@@ -108,7 +116,8 @@ module Kitchen
             retry_limit: settings.retry_limit,
             retry_mode: settings.retry_mode,
             max_attempts: settings.max_attempts,
-            stub_responses: settings.stub_responses
+            stub_responses: settings.stub_responses,
+            **overrides
           )
         end
 

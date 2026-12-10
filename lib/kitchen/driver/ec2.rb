@@ -21,6 +21,8 @@ require "sshkey" unless defined?(SSHKey)
 require "benchmark" unless defined?(Benchmark)
 require "open3" unless defined?(Open3)
 require "json" unless defined?(JSON)
+require "securerandom" unless defined?(SecureRandom)
+require "socket" unless defined?(Addrinfo)
 require "kitchen"
 require_relative "ec2_version"
 require_relative "aws/client"
@@ -78,6 +80,9 @@ module Kitchen
         end
       end
       default_config :private_ip_address, nil
+      default_config :network_interface_count, nil
+      default_config :network_interfaces, nil
+      default_config :elastic_ip, false
       default_config :iam_profile_name,   nil
       default_config :spot_price,         nil
       default_config :block_duration_minutes, nil
@@ -244,6 +249,83 @@ module Kitchen
         end
       end
 
+      # The payload generator does arithmetic on the count and treats each
+      # `network_interfaces` entry as a Hash, so a malformed value otherwise
+      # surfaces as a bare Ruby error mid-launch (or, for a Hash in place of
+      # an Array, as key/value pairs mistaken for interfaces).
+      validations[:network_interface_count] = lambda do |attr, val, _driver|
+        unless val.nil? || (val.is_a?(Integer) && val >= 1)
+          warn "'#{val.inspect}' is an invalid value for option '#{attr}'. " \
+            "It must be a whole number of 1 or more."
+          exit!
+        end
+      end
+
+      # Whether a value is one `elastic_ip` accepts: off (`nil`/`false`),
+      # `true` to allocate one, or a String naming an existing address.
+      # Anything else would otherwise fail inside {#find_elastic_ip}, after
+      # the instance is already running.
+      #
+      # @param val [Object] the configured value
+      # @return [Boolean]
+      def self.valid_elastic_ip?(val)
+        [nil, true, false].include?(val) || val.is_a?(String)
+      end
+
+      validations[:elastic_ip] = lambda do |attr, val, _driver|
+        unless valid_elastic_ip?(val)
+          warn "'#{val.inspect}' is an invalid value for option '#{attr}'. " \
+            "Valid values are true, false, or an allocation ID or public IP."
+          exit!
+        end
+      end
+
+      # AWS refuses to auto-assign a public IP on any launch with more than one
+      # interface, so this combination can only fail -- and it fails after the
+      # security group and key pair have been created. `elastic_ip` is how a
+      # multi-interface instance gets a public address.
+      validations[:associate_public_ip] = lambda do |attr, val, driver|
+        next unless val == true
+
+        interfaces = driver[:network_interfaces]
+        count = driver[:network_interface_count]
+        multiple = interfaces.is_a?(Array) ? !interfaces.empty? : count.is_a?(Integer) && count > 1
+        if multiple
+          warn "'#{attr}: true' cannot be used with more than one network interface: " \
+            "AWS will not auto-assign a public IP when launching with several. " \
+            "Please use 'elastic_ip: true' instead."
+          exit!
+        end
+      end
+
+      # `network_interfaces` decides the interface count when both are set, so
+      # a count that disagrees with it would be silently ignored.
+      validations[:network_interfaces] = lambda do |attr, val, driver|
+        next if val.nil?
+
+        unless val.is_a?(Array) && val.all?(Hash)
+          warn "Option '#{attr}' must be a list of hashes, one per interface " \
+            "beyond the primary. Example: [{subnet_id: 'subnet-123'}]"
+          exit!
+        end
+
+        val.each_with_index do |entry, i|
+          unless valid_elastic_ip?(entry[:elastic_ip])
+            warn "'#{entry[:elastic_ip].inspect}' is an invalid 'elastic_ip' for entry #{i} of '#{attr}'. " \
+              "Valid values are true, false, or an allocation ID or public IP."
+            exit!
+          end
+        end
+
+        count = driver[:network_interface_count]
+        if count && count != val.length + 1
+          warn "'network_interface_count' is #{count}, but '#{attr}' describes " \
+            "#{val.length + 1} interfaces (the primary plus #{val.length}). " \
+            "Please make them agree, or set only '#{attr}'."
+          exit!
+        end
+      end
+
       # empty keys cause failures when tagging and they make no sense
       validations[:tags] = lambda do |_attr, val, _driver|
         # if someone puts the tags each on their own line it's an array not a hash
@@ -266,12 +348,16 @@ module Kitchen
       # @raise [Kitchen::UserError] when the platform is misconfigured such
       #   that the run could not succeed
       def create(state)
+        if state[:pending_elastic_ip_allocations] || state[:pending_elastic_ip_associations]
+          raise Kitchen::ActionFailed, "An Elastic IP request still needs recovery. Run destroy before creating again."
+        end
         return if state[:server_id]
 
         # Deliberately checked here rather than inside #launch_instance: that
         # method rewrites every exception it sees into an "is this AMI available
         # in this region" message, which would bury this one.
         assert_powershell_shell_type!
+        assert_elastic_ips_available!
 
         launch_instance(state)
       end
@@ -408,6 +494,9 @@ module Kitchen
 
         info("EC2 instance <#{state[:server_id]}> ready (hostname: #{state[:hostname]}).")
 
+        primary_elastic_ip = associate_elastic_ips(state)
+        refresh_hostname_after_elastic_ip(state, primary_elastic_ip) if primary_elastic_ip
+
         if config[:use_instance_connect]
           instance_connect_setup_ready(state)
         elsif config[:use_ssm_session_manager]
@@ -531,16 +620,19 @@ module Kitchen
               warn("Received #{e}, instance was probably already destroyed. Ignoring")
             end
           end
-          # Two cleanups below cannot succeed while the instance is still
-          # shutting down, so either of them means waiting termination out:
-          # an auto-created security group cannot be deleted while an instance
-          # still references it, and a dedicated host goes on listing a
-          # terminating instance, which blocks its release.
+          # None of the cleanups below can succeed while the instance is
+          # still shutting down, so any of them means waiting termination
+          # out: an auto-created security group cannot be deleted while an
+          # instance still references it, a dedicated host goes on listing a
+          # terminating instance which blocks its release, and a driver-owned
+          # Elastic IP cannot be released while its association -- torn down
+          # as the instance's network interfaces are deleted -- still exists.
           #
           # The host case used to be missing, so a run that supplied its own
           # `security_group_ids` skipped the wait, found the host still
           # occupied, and silently left it allocated and billing.
-          if (state[:auto_security_group_id] || state[:allocated_host_id]) &&
+          if (state[:auto_security_group_id] || state[:allocated_host_id] ||
+              !Array(state[:auto_elastic_ip_allocation_ids]).empty? || state[:pending_elastic_ip_associations]) &&
               server && ec2.instance_exists?(state[:server_id])
             wait_log = proc do |attempts|
               c = attempts * config[:retryable_sleep]
@@ -558,27 +650,37 @@ module Kitchen
           state.delete(:hostname)
         end
 
-        # Clean up any auto-created security groups or keys.
-        delete_security_group(state)
-        delete_key(state)
+        failures = []
+        %i{delete_security_group delete_key release_elastic_ips release_allocated_host}.each do |cleanup|
+          send(cleanup, state)
+        rescue ::StandardError => e
+          failures << e
+        end
+        raise failures.first if failures.size == 1
+        raise Kitchen::ActionFailed, failures.map(&:message).join("; ") unless failures.empty?
+      end
 
-        # Release the dedicated host this instance's create allocated, if it
-        # allocated one and nothing else is left running on it.
-        #
-        # Only that host. Dedicated hosts are a shared pool -- create places
-        # onto any managed host with room rather than always allocating, so
-        # most runs allocate nothing -- and releasing every empty managed host
-        # tore down hosts belonging to other suites, including one allocated
-        # seconds earlier by a concurrent run whose instance had not launched
-        # onto it yet.
+      # Release the dedicated host this instance's create allocated, if it
+      # allocated one and nothing else is left running on it.
+      #
+      # Only that host. Dedicated hosts are a shared pool -- create places
+      # onto any managed host with room rather than always allocating, so
+      # most runs allocate nothing -- and releasing every empty managed host
+      # tore down hosts belonging to other suites, including one allocated
+      # seconds earlier by a concurrent run whose instance had not launched
+      # onto it yet.
+      #
+      # @param state [Hash] the instance state, cleaned up in place
+      # @return [void]
+      def release_allocated_host(state)
         return unless config[:tenancy] == "host" && allow_deallocate_host?
 
-        host_id = state.delete(:allocated_host_id)
+        host_id = state[:allocated_host_id]
         return unless host_id
 
         host = host_for_id(host_id)
         # Already gone, or never usable: nothing to release either way.
-        return if host.nil? || host.state != "available"
+        return state.delete(:allocated_host_id) if host.nil? || host.state != "available"
 
         unless host_unused?(host)
           # Test Kitchen deletes the state file once destroy returns, taking
@@ -587,10 +689,12 @@ module Kitchen
           error("Dedicated host #{host_id} still has instances on it and was not released. " \
                 "A dedicated host bills from allocation until it is released. Release it with: " \
                 "aws ec2 release-hosts --region #{config[:region]} --host-ids #{host_id}")
+          state.delete(:allocated_host_id)
           return
         end
 
         deallocate_host(host_id)
+        state.delete(:allocated_host_id)
       end
 
       # EC2 instance states in which the instance still exists as a resource.
@@ -1444,7 +1548,7 @@ module Kitchen
 
       # Attach a pre-existing elastic network interface to the instance.
       #
-      # Attached at device index 1, leaving index 0 for the primary interface.
+      # Uses the first device index left free on the primary network card.
       # An interface that is already attached is left alone, and one that does
       # not exist is reported without failing the run, since the instance itself
       # is already up by this point.
@@ -1462,7 +1566,7 @@ module Kitchen
           if check_eni.attachment.nil?
             unless state[:server_id].nil?
               client.attach_network_interface({
-                                                device_index: 1,
+                                                device_index: next_network_device_index,
                                                 instance_id: state[:server_id],
                                                 network_interface_id: config[:elastic_network_interface_id],
                                               })
@@ -1474,6 +1578,361 @@ module Kitchen
         rescue ::Aws::EC2::Errors::InvalidNetworkInterfaceIDNotFound => e
           warn(e)
         end
+      end
+
+      # Resolve an `elastic_ip` config value naming an already-existing
+      # address to that address.
+      #
+      # Accepts an allocation ID (`eipalloc-...`) or a bare public IP
+      # address, either of which uniquely identifies one Elastic IP.
+      #
+      # @api private
+      # @param value [String] an allocation ID or public IP address
+      # @return [Aws::EC2::Types::Address]
+      # @raise [Kitchen::UserError] when no matching address exists
+      def find_elastic_ip(value)
+        addresses = if value.start_with?("eipalloc-")
+                      ec2.client.describe_addresses(allocation_ids: [value]).addresses
+                    else
+                      ec2.client.describe_addresses(public_ips: [value]).addresses
+                    end
+        return addresses.first unless addresses.empty?
+
+        raise Kitchen::UserError, "elastic_ip #{value.inspect} does not match any existing Elastic IP"
+      rescue ::Aws::EC2::Errors::InvalidAddressNotFound, ::Aws::EC2::Errors::InvalidAllocationIDNotFound
+        raise Kitchen::UserError, "elastic_ip #{value.inspect} does not match any existing Elastic IP"
+      end
+
+      # Persist the intent before sending a mutation so a lost response or an
+      # interrupted create leaves destroy enough information to reconcile it.
+      def checkpoint_elastic_ips(state)
+        file = Kitchen::StateFile.new(config[:kitchen_root], instance.name)
+        if file.respond_to?(:write_atomically)
+          file.write_atomically(state)
+        else
+          file.write(state)
+        end
+      end
+
+      def record_elastic_ip_request(state, key, intent)
+        (state[key] ||= []) << intent
+        checkpoint_elastic_ips(state)
+        begin
+          yield
+        rescue ::Aws::EC2::Errors::ServiceError => e
+          # A rejected request did not mutate AWS. Timeouts and server errors
+          # leave the outcome unknown and must retain their recovery record.
+          status = e.context.http_response.status_code
+          raise unless (400..499).cover?(status) && !e.code.match?(/Timeout/i) && status != 408
+
+          state[key].delete(intent)
+          state.delete(key) if state[key].empty?
+          checkpoint_elastic_ips(state)
+          raise
+        end
+        state[key].delete(intent)
+        state.delete(key) if state[key].empty?
+        checkpoint_elastic_ips(state)
+      end
+
+      def allocate_elastic_ip(state)
+        token = SecureRandom.uuid
+        address = nil
+        record_elastic_ip_request(state, :pending_elastic_ip_allocations, token) do
+          address = ec2.single_attempt_client.allocate_address(
+            domain: "vpc",
+            tag_specifications: [{
+              resource_type: "elastic-ip",
+              tags: [{ key: "created-by", value: "test-kitchen" }, { key: "kitchen-allocation-request", value: token }],
+            }]
+          )
+          (state[:auto_elastic_ip_allocation_ids] ||= []) << address.allocation_id
+        end
+        address
+      end
+
+      # EC2 device indices are local to each network card. Use the same
+      # defaults as RunInstances for count-only and explicit interfaces.
+      def configured_network_interfaces
+        interfaces = { [0, 0] => config[:elastic_ip] }
+        instance_generator.additional_network_interface_overrides.each_with_index do |entry, i|
+          slot = [entry.fetch(:network_card_index, 0), entry.fetch(:device_index, i + 1)]
+          interfaces[slot] = entry[:elastic_ip]
+        end
+        interfaces
+      end
+
+      def next_network_device_index
+        occupied = configured_network_interfaces.keys
+        (1..).find { |index| !occupied.include?([0, index]) }
+      end
+
+      def elastic_ip_requests
+        configured_network_interfaces.select { |_slot, value| value }
+      end
+
+      # Refuse to launch when an `elastic_ip` names an address that does not
+      # exist or is already associated with something else.
+      #
+      # Associating an address in use would take it from whatever holds it,
+      # and destroying the Kitchen instance would not give it back. Checking
+      # before launch means a bad name costs nothing.
+      #
+      # @raise [Kitchen::UserError] when a named address is missing or in use
+      # @return [void]
+      def assert_elastic_ips_available!
+        elastic_ip_requests.each do |_device_index, value|
+          next if value == true
+
+          address = find_elastic_ip(value)
+          next unless address.association_id
+
+          raise Kitchen::UserError,
+            "elastic_ip #{value.inspect} is already associated with " \
+            "#{address.instance_id || address.network_interface_id}. " \
+            "Please name an unassociated address, or use 'elastic_ip: true' to allocate one."
+        end
+      end
+
+      # Associate Elastic IPs onto whichever interfaces asked for one.
+      #
+      # `elastic_ip` at the top level names the primary interface's (device
+      # index 0) address; each `network_interfaces` entry may set its own
+      # `elastic_ip` for that specific additional interface -- found by the
+      # entry's own `device_index` when it overrides one, rather than by its
+      # position in the list. Neither setting
+      # is ever inherited by an interface that did not ask for one itself,
+      # for the same reason a second interface never inherits
+      # `associate_public_ip_address` in
+      # {Kitchen::Driver::Aws::InstanceGenerator#default_network_interface}: a
+      # NIC should never silently end up internet-facing.
+      #
+      # `true` allocates a fresh, driver-owned Elastic IP that
+      # {#release_elastic_ips} will release on destroy. A String looks up an
+      # existing Elastic IP by allocation ID or public IP address and
+      # associates it without taking ownership of it -- destroy leaves it
+      # exactly as it was found, still allocated and available for the next
+      # run to reuse. `false` or unset does nothing.
+      #
+      # @param state [Hash] the instance state, updated in place with
+      #   `:auto_elastic_ip_allocation_ids` for any newly-allocated addresses
+      # @return [String, nil] the new public IP of the primary interface, if requested
+      def associate_elastic_ips(state)
+        requests = elastic_ip_requests
+        return if requests.empty?
+
+        slots = requests.keys
+        network_interface_ids = wait_for_elastic_ip(state, "network interfaces at card/device #{slots.map { |slot| slot.join("/") }.join(", ")}") do
+          result = ec2.client.describe_instances(instance_ids: [state[:server_id]])
+          server = result.reservations.first&.instances&.first
+          ids = Array(server&.network_interfaces).each_with_object({}) do |eni, found|
+            attachment = eni.attachment
+            next unless attachment
+
+            found[[attachment.network_card_index || 0, attachment.device_index]] = eni.network_interface_id
+          end
+          ids if slots.all? { |slot| ids[slot] }
+        end
+
+        primary_public_ip = nil
+        requests.each do |slot, value|
+          network_interface_id = network_interface_ids.fetch(slot)
+          address =
+            if value == true
+              allocate_elastic_ip(state)
+            else
+              find_elastic_ip(value)
+            end
+          allocation_id = address.allocation_id
+
+          info("Associating Elastic IP allocation <#{allocation_id}> with network interface " \
+               "<#{network_interface_id}> (card/device #{slot.join("/")}).")
+          # The address may have become occupied since the preflight check.
+          record_elastic_ip_request(state, :pending_elastic_ip_associations, [allocation_id, network_interface_id]) do
+            association = ec2.single_attempt_client.associate_address(allocation_id:, network_interface_id:, allow_reassociation: false)
+            (state[:elastic_ip_associations] ||= []) << [allocation_id, association.association_id]
+          end
+          primary_public_ip = address.public_ip if slot == [0, 0]
+        end
+        primary_public_ip
+      end
+
+      # Wait for EC2 to report the primary Elastic IP before choosing the
+      # transport address. An older response can still describe a private-only
+      # instance or include the public IP that the Elastic IP replaced.
+      #
+      # @api private
+      # @param state [Hash] the instance state, updated in place
+      # @param public_ip [String] the Elastic IP just associated with the primary interface
+      # @return [void]
+      def refresh_hostname_after_elastic_ip(state, public_ip)
+        interface = config[:interface]
+        return unless interface.nil? || %w{dns public}.include?(interface)
+
+        state[:hostname] = wait_for_elastic_ip(state, "public endpoint for Elastic IP #{public_ip}") do
+          server = ec2.get_instance(state[:server_id])
+          next unless server.public_ip_address == public_ip
+
+          next public_ip if interface == "public"
+
+          fallback = public_ip if interface.nil?
+
+          name = server.public_dns_name
+          next fallback if name.to_s.empty?
+
+          # EC2 public names resolve to the private address inside the VPC.
+          targets = Addrinfo.getaddrinfo(name, nil, :INET, :STREAM).map(&:ip_address)
+          if !targets.empty? && (targets - [public_ip, server.private_ip_address]).empty?
+            name
+          else
+            fallback
+          end
+        rescue SocketError
+          fallback
+        end
+        info("EC2 instance <#{state[:server_id]}> hostname updated to #{state[:hostname]} " \
+             "after associating an Elastic IP.")
+      end
+
+      # Retry reads while EC2 makes interface and address changes visible.
+      def wait_for_elastic_ip(state, description)
+        attempts = config[:retryable_tries]
+        1.upto(attempts) do |attempt|
+          result = with_request_limit_backoff(state) do
+            yield
+          rescue ::Aws::EC2::Errors::InvalidInstanceIDNotFound
+            # A newly launched instance may not be visible on every read.
+            nil
+          end
+          return result if result
+
+          sleep(config[:retryable_sleep]) if attempt < attempts
+        end
+        raise Kitchen::ActionFailed, "Timed out waiting for #{description} on EC2 instance <#{state[:server_id]}>."
+      end
+
+      # Recover only addresses with both ownership tags, and associations on
+      # the exact ENI named in the original request. Empty reads can lag a
+      # successful mutation, so an inconclusive lookup stays in Kitchen state.
+      def recover_elastic_ip_requests(state, failures)
+        Array(state[:pending_elastic_ip_allocations]).dup.each do |token|
+          ids = wait_for_elastic_ip(state, "allocation request #{token}") do
+            tags = { "created-by" => "test-kitchen", "kitchen-allocation-request" => token }
+            filters = tags.map { |key, value| { name: "tag:#{key}", values: [value] } }
+            addresses = ec2.client.describe_addresses(filters:).addresses.select do |address|
+              actual = address.tags.to_h { |tag| [tag.key, tag.value] }
+              tags.all? { |key, value| actual[key] == value }
+            end
+            # No association was requested before the allocation returned.
+            # Never release an address subsequently attached by another actor.
+            if addresses.any?(&:association_id)
+              raise Kitchen::ActionFailed, "An address for allocation request #{token} is now associated."
+            end
+
+            addresses.map(&:allocation_id) unless addresses.empty?
+          end
+          state[:auto_elastic_ip_allocation_ids] = Array(state[:auto_elastic_ip_allocation_ids]) | ids
+          state[:pending_elastic_ip_allocations].delete(token)
+        rescue ::StandardError => e
+          failures[token] = e
+        end
+
+        Array(state[:pending_elastic_ip_associations]).dup.each do |intent|
+          allocation_id, eni_id = intent
+          wait_for_elastic_ip(state, "association of #{allocation_id} on #{eni_id}") do
+            result = ec2.client.describe_addresses(allocation_ids: [allocation_id])
+            address = result.addresses.find { |entry| entry.allocation_id == allocation_id }
+            next unless address
+
+            if address.association_id
+              owned = Array(state[:auto_elastic_ip_allocation_ids]).include?(allocation_id)
+              if address.network_interface_id == eni_id
+                unless owned
+                  raise Kitchen::ActionFailed, "Manually reconcile borrowed Elastic IP #{allocation_id} on #{eni_id}: " \
+                    "Kitchen cannot verify that it created the observed association #{address.association_id}."
+                end
+                (state[:elastic_ip_associations] ||= []) << [allocation_id, address.association_id]
+              elsif owned
+                raise Kitchen::ActionFailed, "#{allocation_id} is now associated with a different network interface."
+              end
+              true
+            elsif !state[:server_id]
+              # Termination can remove the ENI before association recovery runs.
+              # A surviving ENI with an empty read is still inconclusive.
+              begin
+                ec2.client.describe_network_interfaces(network_interface_ids: [eni_id])
+                false
+              rescue ::Aws::EC2::Errors::InvalidNetworkInterfaceIDNotFound
+                true
+              end
+            end
+          end
+          state[:pending_elastic_ip_associations].delete(intent)
+        rescue ::StandardError => e
+          failures[allocation_id] = e
+        end
+        %i{pending_elastic_ip_allocations pending_elastic_ip_associations}.each do |key|
+          state.delete(key) if Array(state[key]).empty?
+        end
+      end
+
+      # Undo associations by their original IDs, including on retained ENIs.
+      # Release only allocations created by this driver.
+      #
+      # @api private
+      # @param state [Hash] Instance state hash.
+      # @return [void]
+      # @raise [Kitchen::ActionFailed] when any address could not be released;
+      #   those addresses' IDs are left in state for a retried destroy
+      def release_elastic_ips(state)
+        failures = {}
+        if state[:pending_elastic_ip_allocations] || state[:pending_elastic_ip_associations]
+          recover_elastic_ip_requests(state, failures)
+          checkpoint_elastic_ips(state)
+        end
+        allocation_ids = Array(state[:auto_elastic_ip_allocation_ids])
+        associations = Array(state[:elastic_ip_associations])
+        return if allocation_ids.empty? && associations.empty? && failures.empty?
+
+        # Each ID stays in state until its address is confirmed gone, so a
+        # failure part-way leaves a retried destroy everything it still needs
+        # to release rather than an address left allocated and billing.
+        remaining = associations.reject do |allocation_id, association_id|
+          ec2.client.disassociate_address(association_id:)
+          true
+        rescue ::Aws::EC2::Errors::InvalidAssociationIDNotFound
+          true
+        rescue ::Aws::EC2::Errors::ServiceError, Seahorse::Client::NetworkingError => e
+          failures[allocation_id] = e
+          false
+        end
+        if remaining.empty?
+          state.delete(:elastic_ip_associations)
+        else
+          state[:elastic_ip_associations] = remaining
+        end
+
+        allocation_ids.each do |allocation_id|
+          next if failures.key?(allocation_id)
+
+          info("Releasing automatic Elastic IP #{allocation_id}")
+          ec2.client.release_address(allocation_id:)
+        rescue ::Aws::EC2::Errors::InvalidAllocationIDNotFound => e
+          warn(e)
+        rescue ::Aws::EC2::Errors::ServiceError, Seahorse::Client::NetworkingError => e
+          failures[allocation_id] = e
+        end
+
+        if failures.empty?
+          state.delete(:auto_elastic_ip_allocation_ids)
+          return
+        end
+
+        state[:auto_elastic_ip_allocation_ids] = allocation_ids & failures.keys
+        state.delete(:auto_elastic_ip_allocation_ids) if state[:auto_elastic_ip_allocation_ids].empty?
+        details = failures.map { |id, e| "#{id} (#{e.message})" }.join(", ")
+        raise Kitchen::ActionFailed,
+          "Could not clean up Elastic IP(s): #{details}. They are kept in state; run destroy again to retry."
       end
 
       # Clean up a temporary security group for this instance.
