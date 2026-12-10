@@ -31,12 +31,10 @@ module Kitchen
       #
       # @author Tyler Ball <tball@chef.io>
       class Client
-        # Configure the AWS SDK for this driver's connection settings.
+        # Store the driver's options for its own EC2 client.
         #
-        # These settings are applied to the SDK's process-wide configuration
-        # rather than held on this object. The EC2 client resolves them on
-        # first use. The resource interface and other AWS services share that
-        # client's connection settings. A nil retry limit preserves the SDK default.
+        # The SDK still resolves credentials and defaults on first use. The
+        # resource interface and other services share that client's settings.
         #
         # @param region [String] the AWS region, e.g. "us-west-2"
         # @param profile_name [String] shared credentials profile to use
@@ -50,13 +48,8 @@ module Kitchen
           retry_limit = nil,
           ssl_verify_peer = true
         )
-          ::Aws.config.update(
-            region:,
-            profile: profile_name,
-            http_proxy:,
-            ssl_verify_peer:
-          )
-          ::Aws.config.update(retry_limit:) unless retry_limit.nil?
+          @client_options = { region:, profile: profile_name, http_proxy:, ssl_verify_peer: }
+          @client_options[:retry_limit] = retry_limit unless retry_limit.nil?
         end
 
         # create a new AWS EC2 instance
@@ -97,7 +90,7 @@ module Kitchen
         #
         # @return [Aws::EC2::Client]
         def client
-          @client ||= ::Aws::EC2::Client.new
+          @client ||= ::Aws::EC2::Client.new(**@client_options)
         end
 
         # Build a service client using the same resolved settings as EC2.

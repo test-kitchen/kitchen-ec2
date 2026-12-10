@@ -1009,8 +1009,6 @@ RSpec.describe Kitchen::Driver::Ec2 do
         )
       end
 
-      before { allow(::Aws::EC2::Client).to receive(:new).and_return(ec2_client) }
-
       it "tries each matching subnet in turn" do
         attempts = []
         allow(aws_client).to receive(:create_instance) do
@@ -1276,7 +1274,6 @@ RSpec.describe Kitchen::Driver::Ec2 do
     end
 
     before do
-      allow(::Aws::EC2::Client).to receive(:new).and_return(ec2_client)
       state[:server_id] = "i-0123456789abcdef0"
     end
 
