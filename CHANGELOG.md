@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## [4.0.0](https://github.com/test-kitchen/kitchen-ec2/compare/v3.23.1...v4.0.0) (2026-12-10)
+
+
+### ⚠ BREAKING CHANGES
+
+* add multi-NIC and Elastic IP support
+* kitchen-ec2 now requires Ruby 4.0 or later.
+* report EC2 AMI Inspector findings
+
+### Features
+
+* add multi-NIC and Elastic IP support ([780da0d](https://github.com/test-kitchen/kitchen-ec2/commit/780da0df4b6208f8464658ba079882137cebee96))
+* export EC2 instances as private AMIs ([128feb5](https://github.com/test-kitchen/kitchen-ec2/commit/128feb5fc723c69ae5bff5e14615e5ab9e69fa3d))
+* report EC2 AMI Inspector findings ([8c50984](https://github.com/test-kitchen/kitchen-ec2/commit/8c50984e56d6a8d6d4387308ce9852a3d1ec0dce))
+* require Ruby 4.0 ([aad2193](https://github.com/test-kitchen/kitchen-ec2/commit/aad2193daf8cd5b9f6780c30d0909d2a00da7817))
+
+
+### Bug Fixes
+
+* allow Test Kitchen 5 ([8489c62](https://github.com/test-kitchen/kitchen-ec2/commit/8489c623786310462518e6698e2a08873557eaab))
+
 ## [3.23.1](https://github.com/test-kitchen/kitchen-ec2/compare/v3.23.0...v3.23.1) (2026-08-30)
 
 
