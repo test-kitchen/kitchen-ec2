@@ -3,12 +3,11 @@
 
 require "aws-sdk-ec2"
 require "aws-sdk-sts"
-require "fileutils" unless defined?(FileUtils)
-require "json" unless defined?(JSON)
 require "securerandom" unless defined?(SecureRandom)
-require "tempfile" unless defined?(Tempfile)
 require "timeout" unless defined?(Timeout)
 require_relative "ami_export_guest"
+require_relative "ami_export_journal"
+require_relative "ami_export_resources"
 
 module Kitchen
   module Driver
@@ -22,11 +21,6 @@ module Kitchen
           "artifact" => "artifact",
           "source_copy" => "source-copy",
           "lock" => "lock",
-        }.freeze
-        FAILED_IMAGE_STATES = %w{failed error invalid deregistered}.freeze
-        REJECTED_COPY_LAUNCH_CODES = %w{
-          InstanceLimitExceeded VcpuLimitExceeded InvalidGroupNotFound InvalidSubnetIDNotFound
-          InvalidParameterValue InvalidParameterCombination UnauthorizedOperation
         }.freeze
         POLL_INTERVAL = 5
 
@@ -52,11 +46,14 @@ module Kitchen
         def call(publish: false)
           validate_settings
           configure_inspector_scan if publish
-          @deadline = clock + @timeout
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @timeout
           @account = @ec2.service_client(::Aws::STS::Client).get_caller_identity.account
-          with_journal do
-            @record = File.exist?(@journal_path) ? JSON.parse(File.read(@journal_path)) : nil
-            if @record.nil? || new_attempt?
+          @journal = AmiExportJournal.new(@kitchen_root, @account, @region, @source_id)
+          @resources = AmiExportResources.new(@driver, @client, @journal, source_id: @source_id, account: @account,
+            ownership_tags: @ownership_tags, description: @description, associate_public_ip: @associate_public_ip,
+            deadline: deadline, poll_interval: POLL_INTERVAL)
+          @journal.synchronize do
+            if record.nil? || new_attempt?
               start_attempt
             else
               validate_resume_settings
@@ -64,19 +61,23 @@ module Kitchen
             resume
           rescue Failed, Pending, ::Aws::Errors::ServiceError, Seahorse::Client::NetworkingError,
             Kitchen::Transport::TransportFailed, Timeout::Error, Interrupt => error
-            raise unless @record
+            raise unless record
 
             message = "#{summary}. #{error.message}"
             raise Pending, "#{message} Re-run the same export to reconcile it." unless terminal?
 
             raise Failed, message
           rescue SystemExit
-            @driver.warn("#{summary}. Re-run the same export to reconcile it.") if @record && !terminal?
+            @driver.warn("#{summary}. Re-run the same export to reconcile it.") if record && !terminal?
             raise
           end
         end
 
         private
+
+        def record
+          @journal.record
+        end
 
         def validate_settings
           unless @settings.is_a?(Hash)
@@ -138,28 +139,28 @@ module Kitchen
         end
 
         def validate_resume_settings
-          unless @ownership_tags == @record.fetch("ownership_tags", DEFAULT_OWNERSHIP_TAGS)
+          unless @ownership_tags == record.fetch("ownership_tags", DEFAULT_OWNERSHIP_TAGS)
             raise Pending, "Restore the original ownership tag settings before resuming this export."
           end
 
-          if @record["prepare_sha256"] && !@record["prepared"] && %w{capture prepare}.include?(@record["phase"])
+          if record["prepare_sha256"] && !record["prepared"] && %w{capture prepare}.include?(record["phase"])
             raise Pending, "Resume this older export with the driver version and configuration that started it."
           end
 
-          return if @record["phase"] == "failed"
+          return if record["phase"] == "failed"
 
-          if @description != @record["description"]
-            if @record["phase"] == "ready"
+          if @description != record["description"]
+            if record["phase"] == "ready"
               raise Failed, "This AMI has a different description. Use a new AMI name."
             end
 
             raise Pending, "Restore the original description before resuming this export."
           end
 
-          saved_cleanup = @record.fetch("cleanup") { @guest.cleanup_options({}) }
+          saved_cleanup = record.fetch("cleanup") { @guest.cleanup_options({}) }
           return if @cleanup == saved_cleanup
 
-          if @record["phase"] == "ready"
+          if record["phase"] == "ready"
             raise Failed, "This AMI was prepared with different cleanup settings. Use a new AMI name."
           end
 
@@ -178,195 +179,91 @@ module Kitchen
           @inspector_scan = AmiInspectorScan.new(@driver, @ec2.service_client(::Aws::Inspector2::Client))
         end
 
-        def with_journal
-          dir = File.join(@kitchen_root, ".kitchen", "ec2-exports")
-          FileUtils.mkdir_p(dir, mode: 0o700)
-          @journal_path = File.join(dir, "#{@account}-#{@region}-#{@source_id}.json")
-          File.open("#{@journal_path}.lock", File::RDWR | File::CREAT, 0o600) do |lock|
-            raise Pending, "An export for #{@source_id} is active in this project." unless lock.flock(File::LOCK_EX | File::LOCK_NB)
-
-            yield
-          end
-        end
-
         def new_attempt?
-          return false if @name == @record.fetch("name")
+          return false if @name == record.fetch("name")
           return true if terminal?
 
-          raise Pending, "Recover AMI #{@record.fetch("name")} before requesting another export."
+          raise Pending, "Recover AMI #{record.fetch("name")} before requesting another export."
         end
 
         def terminal?
-          %w{ready failed}.include?(@record["phase"])
+          %w{ready failed}.include?(record["phase"])
         end
 
         def start_attempt
-          source, owner = source_instance
+          source, owner = @resources.source_instance
           raise Failed, "The source is in a different AWS account." unless owner == @account
 
-          disk = validate_source(source)
-          check_name!(@name)
+          disk = @resources.validate_source(source)
+          @resources.check_name!(@name)
           @guest.validate_config
           id = SecureRandom.uuid
           capture_name = "test-kitchen-copy-#{id}"
-          dry_run(:create_image, **image_request(@source_id, capture_name, :source_copy, id))
-          options = copy_options(source, disk.volume_id)
-          dry_run(:run_instances, **build_copy_request(options, source.image_id, id))
-          dry_run(:create_key_pair, key_name: lock_name, key_type: "ed25519",
-            tag_specifications: [tag_spec("key-pair", :lock, id)])
-          @record = {
+          options = @resources.preflight_capture(source, disk, capture_name, id)
+          @journal.start(
             "id" => id, "owner" => owner, "region" => @region, "source" => @source_id,
             "source_power" => source.state.name, "source_volume" => disk.volume_id,
             "name" => @name, "description" => @description, "capture_name" => capture_name,
             "ownership_tags" => @ownership_tags, "cleanup" => @cleanup, "copy_options" => options,
             "phase" => "capture"
-          }
-          save
-        end
-
-        def source_instance
-          reservation = @client.describe_instances(instance_ids: [@source_id]).reservations.first
-          source = reservation&.instances&.first
-          unless source && %w{running stopped pending stopping}.include?(source.state.name)
-            raise Failed, "EC2 source #{@source_id} is missing or has been terminated."
-          end
-
-          [source, reservation.owner_id]
-        rescue ::Aws::EC2::Errors::InvalidInstanceIDNotFound
-          raise Failed, "EC2 source #{@source_id} is missing in #{@region}."
-        end
-
-        def validate_source(source)
-          image = @client.describe_images(image_ids: [source.image_id]).images.first
-          unless image && source.platform != "windows" && source.virtualization_type == "hvm"
-            raise Failed, "AMI export requires an HVM instance with a visible source AMI and an SSH-compatible guest."
-          end
-
-          mapping = source.block_device_mappings.first
-          type = @client.describe_instance_types(instance_types: [source.instance_type]).instance_types.first
-          unless source.root_device_type == "ebs" && source.block_device_mappings.length == 1 &&
-              mapping.device_name == source.root_device_name && mapping.ebs&.volume_id &&
-              image.block_device_mappings.all? { |device| device.device_name == image.root_device_name || device.virtual_name&.match?(/\Aephemeral[0-9]+\z/) } &&
-              type && !type.instance_storage_supported
-            raise Failed, "AMI export requires one EBS root disk and no additional disks or instance store."
-          end
-
-          unless %w{running stopped}.include?(source.state.name) &&
-              !source.instance_lifecycle && source.placement.tenancy == "default" &&
-              source.subnet_id && source.network_interfaces.length == 1 &&
-              !source.security_groups.empty?
-            raise Failed, "AMI export requires a running or stopped on-demand VPC instance with default tenancy and one network interface."
-          end
-
-          mapping.ebs
+          )
         end
 
         def resume
           if terminal?
-            return handoff(confirmed_artifact) if @record["phase"] == "ready"
+            return handoff(@resources.confirmed_artifact) if record["phase"] == "ready"
 
-            raise Failed, @record["failure"] || "The recorded artifact is no longer available. Choose a new AMI name for another export."
+            raise Failed, record["failure"] || "The recorded artifact is no longer available. Choose a new AMI name for another export."
           end
 
-          return complete if @record["phase"] == "unlock"
+          return complete if record["phase"] == "unlock"
 
-          lock = acquire_cloud_lock
+          lock = @resources.acquire_cloud_lock
           begin
-            dry_run(:delete_key_pair, key_pair_id: lock.key_pair_id) unless @record["restore_source"]
+            @resources.preflight_unlock(lock) unless record["restore_source"]
             reconcile_export
           rescue Failed => error
             # An image name collision or a failed image is definitive. Preserve
             # the artifact and remove only resources owned by this attempt.
-            save("failure" => error.message, "phase" => "cleanup")
+            @journal.save("failure" => error.message, "phase" => "cleanup")
           end
 
-          finish if @record["phase"] == "cleanup"
+          finish if record["phase"] == "cleanup"
         end
 
         def reconcile_export
-          case @record["phase"]
+          case record["phase"]
           when "capture"
             capture_source
-            save("phase" => "prepare")
+            @journal.save("phase" => "prepare")
             prepare_copy
           when "prepare"
             prepare_copy
           end
-          capture_artifact if @record["phase"] == "image"
-        end
-
-        def lock_name
-          "test-kitchen-export-#{@source_id}"
-        end
-
-        def acquire_cloud_lock
-          pair = find_lock
-          unless pair
-            begin
-              # The key is only a uniquely named EC2 resource used as a mutex.
-              # Its generated private material is discarded and never used.
-              @client.create_key_pair(key_name: lock_name, key_type: "ed25519",
-                tag_specifications: [tag_spec("key-pair", :lock)])
-            rescue ::Aws::EC2::Errors::InvalidKeyPairDuplicate
-              # Account/Region lock may have been acquired by another project.
-            end
-            pair = poll("the EC2 source lock") { find_lock }
-          end
-
-          unless tagged?(pair, :lock)
-            raise Pending, "EC2 source lock #{lock_name} belongs to another export."
-          end
-
-          pair
-        end
-
-        def find_lock
-          @client.describe_key_pairs(key_names: [lock_name]).key_pairs.first
-        rescue ::Aws::EC2::Errors::InvalidKeyPairNotFound
-          nil
+          capture_artifact if record["phase"] == "image"
         end
 
         def capture_source
           begin
-            source, owner = source_instance
-            check_source_disk!(source, owner)
-            establish_source_power(source) unless @record["source_power_confirmed"]
-            if @record["source_power"] == "stopped" && source.state.name != "stopped"
+            source, owner = @resources.source_instance
+            @resources.check_source_disk!(source, owner)
+            establish_source_power(source) unless record["source_power_confirmed"]
+            if record["source_power"] == "stopped" && source.state.name != "stopped"
               raise Pending, "The originally stopped source changed power state outside this export."
             end
 
-            image = resolve_image(@record["capture_name"], @source_id, :source_copy, "capture_id")
-            unless image || @record["capture_id"]
-              save("restore_source" => @record["source_power"] == "running")
-              stop_instance(@source_id, source.state.name)
-              save("source_stop_confirmed" => true) if @record["restore_source"]
-              submit_image(@record["capture_name"], @source_id, :source_copy, "capture_id")
+            unless @resources.source_capture_known?
+              @journal.save("restore_source" => record["source_power"] == "running")
+              @resources.stop_instance(@source_id, source.state.name)
+              @journal.save("source_stop_confirmed" => true) if record["restore_source"]
+              @resources.capture_source
             end
-            poll("the source root snapshot") do
-              image = resolve_image(@record["capture_name"], @source_id, :source_copy, "capture_id")
-              ensure_image_state!(image)
-              snapshot = tagged_snapshots(:source_copy).find { |item| item.volume_id == @record["source_volume"] }
-              if snapshot&.state == "error"
-                raise Failed, "Source snapshot #{snapshot.snapshot_id} failed."
-              end
-
-              if image && snapshot && %w{pending completed}.include?(snapshot.state)
-                save("capture_snapshot_id" => snapshot.snapshot_id)
-                true
-              end
-            end
+            @resources.wait_for_source_snapshot
           ensure
-            restore_source if @record["restore_source"]
+            restore_source if record["restore_source"]
           end
 
-          wait_for_image(@record["capture_name"], @source_id, :source_copy, "capture_id")
-        end
-
-        def check_source_disk!(source, owner)
-          if owner != @record["owner"] || source.block_device_mappings.length != 1 ||
-              source.block_device_mappings.first.ebs&.volume_id != @record["source_volume"]
-            raise Failed, "The source account or disk layout changed during export."
-          end
+          @resources.wait_for_capture_image
         end
 
         def establish_source_power(source)
@@ -376,458 +273,98 @@ module Kitchen
           end
 
           if power == "running"
-            @guest.validate_running_source(source, remaining)
-            dry_run(:stop_instances, instance_ids: [@source_id])
-            dry_run(:start_instances, instance_ids: [@source_id])
+            @guest.validate_running_source(source, @resources.remaining)
+            @resources.preflight_source_power
           end
-          save("source_power" => power, "source_power_confirmed" => true)
+          @journal.save("source_power" => power, "source_power_confirmed" => true)
         end
 
         def restore_source
-          source, owner = source_instance
-          unless owner == @record["owner"]
+          source, owner = @resources.source_instance
+          unless owner == record["owner"]
             raise Pending, "Cannot restore a source in a different AWS account."
           end
 
-          unless @record["source_stop_confirmed"]
+          unless record["source_stop_confirmed"]
             # A lost StopInstances response can leave a running read stale.
             # Establish a stopped state before undoing the recorded stop.
-            source = stop_instance(@source_id, source.state.name)
-            save("source_stop_confirmed" => true)
+            source = @resources.stop_instance(@source_id, source.state.name)
+            @journal.save("source_stop_confirmed" => true)
           end
           if source.state.name == "stopping"
-            source = wait_for_instance(@source_id, "stopped")
+            source = @resources.wait_for_instance(@source_id, "stopped")
           end
-          @client.start_instances(instance_ids: [@source_id]) if source.state.name == "stopped"
-          poll("source SSH address") do
-            source = wait_for_instance(@source_id, "running")
+          @resources.start_source if source.state.name == "stopped"
+          @resources.poll("source SSH address") do
+            source = @resources.wait_for_instance(@source_id, "running")
             next false unless @guest.address(source)
 
-            @guest.restore_connectivity(source, remaining)
+            @guest.restore_connectivity(source, @resources.remaining)
             true
           end
-          save("restore_source" => false, "source_stop_confirmed" => false)
+          @journal.save("restore_source" => false, "source_stop_confirmed" => false)
         rescue StandardError
           @driver.warn("Source #{@source_id} restoration or SSH check is pending.")
           raise
         end
 
         def prepare_copy
-          if @record["prepare_started"] && !@record["prepared"]
+          if record["prepare_started"] && !record["prepared"]
             raise Failed, "Guest preparation was interrupted. Its result cannot be confirmed."
           end
 
-          unless @record["prepared"]
-            check_name!(@name)
-            copy = launch_copy
-            dry_run(:stop_instances, instance_ids: [copy.instance_id])
-            dry_run(:terminate_instances, instance_ids: [copy.instance_id])
-            dry_run(:create_image, **image_request(copy.instance_id, @name, :artifact, @record["id"]))
-            save("prepare_started" => true)
+          unless record["prepared"]
+            @resources.check_name!(@name)
+            copy = @resources.launch_copy
+            @resources.preflight_preparation(copy)
+            @journal.save("prepare_started" => true)
             begin
-              @guest.prepare(copy, @cleanup, remaining)
+              @guest.prepare(copy, @cleanup, @resources.remaining)
             rescue StandardError => error
               raise Failed, "Preparation failed on #{copy.instance_id} (#{error.class})."
             end
-            save("prepared" => true)
+            @journal.save("prepared" => true)
           end
 
-          copy = prepared_copy
-          stop_instance(copy.instance_id, copy.state.name) { |running| verify_copy_ownership!(running) }
-          save("phase" => "image")
-        end
-
-        def prepared_copy(uncertain_capture: false)
-          id = @record.fetch("copy_id")
-          copy = instance_data(id, missing: uncertain_capture ? :ignore : :fail)
-          raise Pending, "The prepared instance #{id} is not visible yet." unless copy
-
-          if !uncertain_capture && %w{shutting-down terminated}.include?(copy.state.name)
-            raise Failed, "The prepared instance #{id} is gone."
-          end
-
-          verify_copy_ownership!(copy)
-          copy
-        end
-
-        def launch_copy
-          request_copy unless @record["copy_id"]
-
-          copy = wait_for_instance(@record["copy_id"], "running")
-          verify_copy_ownership!(copy)
-          copy
-        end
-
-        def verify_copy_ownership!(copy)
-          unless tagged?(copy, :source_copy) && copy.image_id == @record["capture_id"]
-            raise Pending, "Cannot verify ownership of the preparation instance."
-          end
-        end
-
-        def request_copy
-          recovering = @record["copy_requested"]
-          options = @record.fetch("copy_options").transform_keys(&:to_sym)
-          save("copy_requested" => true)
-          response = @client.run_instances(**build_copy_request(options, @record.fetch("capture_id"), @record["id"]))
-          save("copy_id" => response.instances.first.instance_id)
-        rescue ::Aws::Errors::ServiceError => error
-          # A first launch explicitly rejected by EC2 created no copy. If a
-          # previous request may have succeeded, preserve the journal and token.
-          raise if recovering || !REJECTED_COPY_LAUNCH_CODES.include?(error.code)
-
-          save("copy_requested" => false)
-          raise Failed, "EC2 rejected the preparation instance launch (#{error.code})."
-        end
-
-        def copy_options(source, source_volume_id)
-          volume = @client.describe_volumes(volume_ids: [source_volume_id]).volumes.first
-          raise Failed, "Cannot inspect the source EBS volume." unless volume
-
-          {
-            encrypted: volume.encrypted, kms_key_id: volume.kms_key_id,
-            instance_type: source.instance_type, subnet_id: source.subnet_id,
-            groups: source.security_groups.map(&:group_id), public_ip: public_ip?(source),
-            root: source.root_device_name
-          }
-        end
-
-        def public_ip?(source)
-          return true if source.public_ip_address
-          return false if source.state.name == "running"
-          return @associate_public_ip unless @associate_public_ip.nil?
-
-          subnet = @client.describe_subnets(subnet_ids: [source.subnet_id]).subnets.first
-          subnet.map_public_ip_on_launch
-        end
-
-        def build_copy_request(options, image_id, export_id)
-          ebs = { delete_on_termination: true }
-          if options[:encrypted]
-            ebs[:encrypted] = true
-            ebs[:kms_key_id] = options[:kms_key_id] if options[:kms_key_id]
-          end
-          {
-            image_id: image_id, instance_type: options.fetch(:instance_type),
-            min_count: 1, max_count: 1, client_token: export_id,
-            metadata_options: { http_tokens: "required" },
-            network_interfaces: [{
-              device_index: 0, subnet_id: options.fetch(:subnet_id), groups: options.fetch(:groups),
-              associate_public_ip_address: options.fetch(:public_ip), delete_on_termination: true
-            }],
-            block_device_mappings: [{ device_name: options.fetch(:root), ebs: ebs }],
-            tag_specifications: %w{instance volume network-interface}.map { |type| tag_spec(type, :source_copy, export_id) }
-          }
+          @resources.stop_prepared_copy
+          @journal.save("phase" => "image")
         end
 
         def capture_artifact
-          id = @record.fetch("copy_id")
-          image = resolve_image(@name, id, :artifact, "artifact_id")
-          unless image || @record["artifact_id"]
-            submit_image(@name, id, :artifact, "artifact_id") do
-              # A missing copy after submission does not prove CreateImage failed.
-              copy = prepared_copy(uncertain_capture: @record["artifact_id_requested"])
-              unless copy.state.name == "stopped"
-                raise Pending, "The prepared copy must remain stopped for capture. Reconcile any pending image request."
-              end
-            end
-          end
+          @resources.capture_prepared_copy
           report_artifact
-          wait_for_image(@name, id, :artifact, "artifact_id")
-          save("phase" => "cleanup")
-        end
-
-        def image_request(instance_id, name, role, export_id)
-          {
-            instance_id: instance_id, name: name, no_reboot: true,
-            description: role == :artifact ? @description : "Test Kitchen temporary source copy",
-            tag_specifications: %w{image snapshot}.map { |type| tag_spec(type, role, export_id) }
-          }.compact
-        end
-
-        def submit_image(name, instance_id, role, field)
-          if @record["#{field}_requested"]
-            # A prior CreateImage may have reached EC2. Check again before
-            # replaying the exact same name, which EC2 enforces as unique.
-            3.times do
-              image = resolve_image(name, instance_id, role, field)
-              return image if image
-
-              pause
-            end
-          end
-
-          yield if block_given?
-          save("#{field}_requested" => true)
-          result = @client.create_image(**image_request(instance_id, name, role, @record["id"]))
-          save(field => result.image_id)
-          nil
-        rescue ::Aws::EC2::Errors::InvalidAMINameDuplicate
-          poll("AMI #{name} ownership") { resolve_image(name, instance_id, role, field) }
-        end
-
-        def find_image(name)
-          @client.describe_images(owners: ["self"], include_deprecated: true, include_disabled: true,
-            filters: [{ name: "name", values: [name] }]).images.first
-        end
-
-        def check_name!(name)
-          raise Failed, "AMI name #{name} already belongs to an existing image." if find_image(name)
-        end
-
-        def resolve_image(name, instance_id, role, field)
-          image = find_image(name)
-          return unless image
-
-          if image.owner_id != @record["owner"] || image.source_instance_id != instance_id ||
-              !tagged?(image, role) || (@record[field] && @record[field] != image.image_id)
-            raise Failed, "AMI name #{name} is occupied by an unrelated image."
-          end
-
-          save(field => image.image_id) unless @record[field]
-          image
-        end
-
-        def wait_for_image(name, instance_id, role, field)
-          poll("AMI #{name} to become available") do
-            image = resolve_image(name, instance_id, role, field)
-            ensure_image_state!(image)
-            image if ready_image?(image)
-          end
-        end
-
-        def ensure_image_state!(image)
-          return unless image
-
-          @last_observed = "#{image.image_id} #{image.state}"
-          raise Failed, "AMI #{image.image_id} is public." if image.public
-          return unless FAILED_IMAGE_STATES.include?(image.state)
-
-          if image.image_id == @record["artifact_id"]
-            save("failed_artifact" => true)
-          end
-          raise Failed, "AMI #{image.image_id} is #{image.state}."
-        end
-
-        def ready_image?(image)
-          image && image.state == "available" && image.public == false
-        end
-
-        def stop_instance(id, status)
-          if status == "pending"
-            running = wait_for_instance(id, "running")
-            yield running if block_given?
-            status = running.state.name
-          end
-          @client.stop_instances(instance_ids: [id]) if status == "running"
-          wait_for_instance(id, "stopped")
-        end
-
-        def instance_data(id, missing: :ignore)
-          @client.describe_instances(instance_ids: [id]).reservations.flat_map(&:instances).first
-        rescue ::Aws::EC2::Errors::InvalidInstanceIDNotFound
-          raise Failed, "The prepared instance #{id} is gone." if missing == :fail
-
-          nil
-        end
-
-        def wait_for_instance(id, state)
-          poll("instance #{id} to become #{state}") do
-            server = instance_data(id)
-            @last_observed = "#{id} #{server&.state&.name || "not visible"}"
-            if server && %w{shutting-down terminated}.include?(server.state.name) && state != "terminated"
-              raise Failed, "Instance #{id} is #{server.state.name}."
-            end
-
-            server if server&.state&.name == state
-          end
+          @resources.wait_for_artifact
+          @journal.save("phase" => "cleanup")
         end
 
         def finish
-          restore_source if @record["restore_source"]
-          cleanup_copy
-          cleanup_capture
-          cleanup_failed_artifact
-          confirmed_artifact unless @record["failure"]
-          save("phase" => "unlock")
+          restore_source if record["restore_source"]
+          @resources.cleanup_copy
+          @resources.cleanup_capture
+          @resources.cleanup_failed_artifact
+          @resources.confirmed_artifact unless record["failure"]
+          @journal.save("phase" => "unlock")
           complete
         end
 
         def complete
-          pair = find_lock
-          @client.delete_key_pair(key_pair_id: pair.key_pair_id) if pair && tagged?(pair, :lock)
-          if @record["failure"]
-            save("phase" => "failed")
-            raise Failed, @record["failure"]
+          @resources.release_cloud_lock
+          if record["failure"]
+            @journal.save("phase" => "failed")
+            raise Failed, record["failure"]
           end
 
-          image = confirmed_artifact
-          save("phase" => "ready")
+          image = @resources.confirmed_artifact
+          @journal.save("phase" => "ready")
           handoff(image)
-        end
-
-        def confirmed_artifact
-          image = resolve_image(@name, @record["copy_id"], :artifact, "artifact_id")
-          unless ready_image?(image)
-            raise Pending, "The recorded artifact is no longer visible as a private, available AMI."
-          end
-
-          image
-        end
-
-        def cleanup_copy
-          return if @record["copy_cleaned"]
-          return unless @record["copy_requested"]
-
-          copy = if @record["copy_id"]
-                   instance_data(@record["copy_id"])
-                 else
-                   @client.describe_instances(filters: [
-                     { name: "client-token", values: [@record["id"]] },
-                     *tag_filters(:source_copy),
-                   ]).reservations.flat_map(&:instances).first
-                 end
-          if copy
-            verify_copy_ownership!(copy)
-            unless copy.state.name == "terminated"
-              @client.terminate_instances(instance_ids: [copy.instance_id])
-              wait_for_instance(copy.instance_id, "terminated")
-            end
-          elsif !@record["copy_id"]
-            raise Pending, "The preparation launch outcome is still unknown."
-          end
-
-          poll("preparation volumes to be deleted") do
-            volumes = @client.describe_volumes(filters: tag_filters(:source_copy)).flat_map(&:volumes)
-              .select { |volume| tagged?(volume, :source_copy) }
-            volumes.each do |volume|
-              @client.delete_volume(volume_id: volume.volume_id) if %w{available error}.include?(volume.state)
-            rescue ::Aws::EC2::Errors::InvalidVolumeNotFound
-              next
-            end
-            volumes.empty?
-          end
-          save("copy_cleaned" => true)
-        end
-
-        def cleanup_capture
-          return if @record["capture_cleaned"]
-          return unless @record["capture_id_requested"] || @record["capture_id"]
-
-          name = @record.fetch("capture_name")
-          image = if @record["capture_id"]
-                    resolve_image(name, @source_id, :source_copy, "capture_id")
-                  else
-                    poll("AMI #{name} ownership before cleanup") { resolve_image(name, @source_id, :source_copy, "capture_id") }
-                  end
-          @client.deregister_image(image_id: image.image_id) if image
-          cleanup_snapshots(:source_copy)
-          save("capture_cleaned" => true)
-        end
-
-        def cleanup_failed_artifact
-          return unless @record["failed_artifact"]
-          return if @record["failed_artifact_cleaned"]
-
-          image = resolve_image(@name, @record["copy_id"], :artifact, "artifact_id")
-          if image
-            unless FAILED_IMAGE_STATES.include?(image.state) && !image.public
-              raise Pending, "The failed artifact has changed in EC2. Check its state before retrying cleanup."
-            end
-
-            @client.deregister_image(image_id: image.image_id)
-          end
-          cleanup_snapshots(:artifact)
-          save("failed_artifact_cleaned" => true)
-        end
-
-        def cleanup_snapshots(role)
-          poll("#{role} snapshots to be deleted") do
-            snapshots = tagged_snapshots(role)
-            snapshots.each do |snapshot|
-              @client.delete_snapshot(snapshot_id: snapshot.snapshot_id)
-            rescue ::Aws::EC2::Errors::InvalidSnapshotNotFound, ::Aws::EC2::Errors::InvalidSnapshotInUse
-              next
-            end
-            snapshots.empty?
-          end
-        end
-
-        def tagged_snapshots(role)
-          @client.describe_snapshots(owner_ids: [@account]).flat_map(&:snapshots).select do |snapshot|
-            tagged?(snapshot, role)
-          end
-        end
-
-        def tag_spec(type, role, export_id = @record["id"])
-          { resource_type: type, tags: [
-            { key: @ownership_tags.fetch("export_id_key"), value: export_id },
-            { key: @ownership_tags.fetch("role_key"), value: @ownership_tags.fetch(role.to_s) },
-          ] }
-        end
-
-        def tag_filters(role)
-          [
-            { name: "tag:#{@ownership_tags.fetch("export_id_key")}", values: [@record["id"]] },
-            { name: "tag:#{@ownership_tags.fetch("role_key")}", values: [@ownership_tags.fetch(role.to_s)] },
-          ]
-        end
-
-        def tagged?(resource, role)
-          tags = resource.tags.to_h { |tag| [tag.key, tag.value] }
-          tags[@ownership_tags.fetch("export_id_key")] == @record["id"] &&
-            tags[@ownership_tags.fetch("role_key")] == @ownership_tags.fetch(role.to_s)
-        end
-
-        def dry_run(action, **options)
-          @client.public_send(action, **options, dry_run: true)
-          raise Failed, "EC2 did not confirm the #{action} dry run."
-        rescue ::Aws::EC2::Errors::DryRunOperation
-          nil
-        end
-
-        def save(changes = {})
-          @record.merge!(changes)
-          @record["last_observed"] = @last_observed if @last_observed
-          Tempfile.create(".ec2-export", File.dirname(@journal_path)) do |file|
-            file.write(JSON.generate(@record))
-            file.fsync
-            file.close
-            File.rename(file.path, @journal_path)
-          end
-          File.open(File.dirname(@journal_path), &:fsync)
-        end
-
-        def poll(description)
-          @driver.info("Waiting for #{description} (export #{@record["id"]}).")
-          loop do
-            result = yield
-            return result if result
-
-            pause
-          end
-        end
-
-        def clock
-          Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        end
-
-        def remaining
-          time = @deadline - clock
-          raise Pending, "AMI export timed out." unless time > 0
-
-          time
-        end
-
-        def pause
-          sleep([remaining, POLL_INTERVAL].min)
         end
 
         def report_artifact
           return if @reported_artifact
 
           @reported_artifact = true
-          @driver.info("AMI #{@record["artifact_id"]} acknowledged for export #{@record["id"]}.")
-          @driver.info("aws ec2 describe-images --region #{@region} --image-ids #{@record["artifact_id"]}")
+          @driver.info("AMI #{record["artifact_id"]} acknowledged for export #{record["id"]}.")
+          @driver.info("aws ec2 describe-images --region #{@region} --image-ids #{record["artifact_id"]}")
         end
 
         def handoff(image)
@@ -838,24 +375,24 @@ module Kitchen
         end
 
         def run_inspector_scan(image_id)
-          if @record["inspector_scan_complete"]
-            @driver.info("Inspector scan #{@record["inspector_scan_id"]} previously succeeded for AMI #{image_id}.")
+          if record["inspector_scan_complete"]
+            @driver.info("Inspector scan #{record["inspector_scan_id"]} previously succeeded for AMI #{image_id}.")
             return
           end
 
-          @inspector_scan.call(image_id, @record.fetch("id"), @record["inspector_scan_id"]) do |scan_id|
-            save("inspector_scan_id" => scan_id)
+          @inspector_scan.call(image_id, record.fetch("id"), record["inspector_scan_id"]) do |scan_id|
+            @journal.save("inspector_scan_id" => scan_id)
           end
-          save("inspector_scan_complete" => true)
+          @journal.save("inspector_scan_complete" => true)
         end
 
         def summary
-          parts = ["Export #{@record["id"]}", "phase #{@record["phase"]}",
-                   "AMI #{@record["artifact_id"] || "not yet acknowledged"}"]
-          last_observed = @last_observed || @record["last_observed"]
+          parts = ["Export #{record["id"]}", "phase #{record["phase"]}",
+                   "AMI #{record["artifact_id"] || "not yet acknowledged"}"]
+          last_observed = @journal.last_observed || record["last_observed"]
           parts << "last observed #{last_observed}" if last_observed
-          parts << "source restoration pending" if @record["restore_source"]
-          parts << "temporary resource cleanup pending" if %w{cleanup unlock}.include?(@record["phase"])
+          parts << "source restoration pending" if record["restore_source"]
+          parts << "temporary resource cleanup pending" if %w{cleanup unlock}.include?(record["phase"])
           parts.join(", ")
         end
       end
