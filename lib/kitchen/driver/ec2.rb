@@ -874,7 +874,7 @@ module Kitchen
 
         if config[:subnet_filter]
           # => Enable cascading through matching subnets
-          client = ::Aws::EC2::Client.new(region: config[:region])
+          client = ec2.client
 
           filters = [config[:subnet_filter]].flatten
 
@@ -1440,7 +1440,7 @@ module Kitchen
       # @return [void]
       def attach_network_interface(state)
         info("Attaching Network interface <#{config[:elastic_network_interface_id]}> with the instance <#{state[:server_id]}> .")
-        client = ::Aws::EC2::Client.new(region: config[:region])
+        client = ec2.client
         begin
           check_eni = client.describe_network_interface_attribute({
                                                                     attribute: "attachment",
@@ -1943,7 +1943,9 @@ module Kitchen
       #
       # @return [Kitchen::Driver::Aws::SsmSessionManager]
       def ssm_session_manager
-        @ssm_session_manager ||= Aws::SsmSessionManager.new(config, instance.logger)
+        @ssm_session_manager ||= Aws::SsmSessionManager.new(
+          config, instance.logger, client: ec2.service_client(::Aws::SSM::Client)
+        )
       end
 
       # Wait for an instance to become reachable over SSM.

@@ -123,7 +123,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
 
   def server_data(id)
     {
-      instance_id: id, image_id: id == source ? base : capture, state: { name: @power.fetch(id) },
+      instance_id: id, image_id: id == source ? base : (@copy_image_id || capture), state: { name: @power.fetch(id) },
       instance_type: "t3.micro", root_device_type: "ebs", virtualization_type: "hvm",
       root_device_name: "/dev/sda1", placement: { tenancy: "default" }, subnet_id: "subnet-1234",
       block_device_mappings: @disks || [{ device_name: "/dev/sda1", ebs: { volume_id: "vol-1234" } }],
@@ -537,6 +537,42 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(journal).to include("restore_source" => false)
     expect(@images).to be_empty
     expect(driver.package(state)).to eq(artifact)
+  end
+
+  it "does not stop the prepared copy on resume if its ownership tags change" do
+    client.stub_responses(:stop_instances, ->(context) do
+      write(context) do |params|
+        id = params[:instance_ids].first
+        next "RequestTimeout" if id == copy
+
+        @power[id] = "stopped"
+        {}
+      end
+    end)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    expect(journal).to include("phase" => "prepare", "prepared" => true)
+    @copy_tags = []
+    writes = @writes.dup
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Cannot verify ownership/)
+    expect(@writes).to eq(writes)
+    expect(@power[copy]).to eq("running")
+  end
+
+  it "does not replay a final capture if the copy's source AMI no longer matches" do
+    client.stub_responses(:create_image, ->(context) do
+      write(context) do |params|
+        params[:instance_id] == copy ? "RequestTimeout" : create_image(params)
+      end
+    end)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    expect(journal).to include("phase" => "image", "artifact_id_requested" => true)
+    @copy_image_id = "ami-different"
+    writes = @writes.dup
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Cannot verify ownership/)
+    expect(@writes).to eq(writes)
+    expect(@images).not_to have_key(name)
   end
 
   it "recovers the same image after CreateImage reached EC2 and its response was lost" do

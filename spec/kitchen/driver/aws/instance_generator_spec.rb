@@ -22,12 +22,6 @@ RSpec.describe Kitchen::Driver::Aws::InstanceGenerator do
   let(:config) { base_config }
   let(:base_config) { { region: "us-west-2", instance_type: "t3.micro", image_id: "ami-0123456789abcdef0" } }
 
-  # `ec2_instance_data` builds its own EC2 client rather than using the wrapper
-  # it was handed, so lookups are intercepted at the constructor.
-  before do
-    allow(::Aws::EC2::Client).to receive(:new).and_return(ec2_client)
-  end
-
   def instance_data
     generator.ec2_instance_data
   end

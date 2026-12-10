@@ -433,19 +433,20 @@ module Kitchen
           end
 
           copy = prepared_copy
-          stop_instance(copy.instance_id, copy.state.name)
+          stop_instance(copy.instance_id, copy.state.name) { |running| verify_copy_ownership!(running) }
           save("phase" => "image")
         end
 
-        def prepared_copy
+        def prepared_copy(uncertain_capture: false)
           id = @record.fetch("copy_id")
-          copy = instance_data(id, missing: :fail)
+          copy = instance_data(id, missing: uncertain_capture ? :ignore : :fail)
           raise Pending, "The prepared instance #{id} is not visible yet." unless copy
 
-          if %w{shutting-down terminated}.include?(copy.state.name)
+          if !uncertain_capture && %w{shutting-down terminated}.include?(copy.state.name)
             raise Failed, "The prepared instance #{id} is gone."
           end
 
+          verify_copy_ownership!(copy)
           copy
         end
 
@@ -453,11 +454,14 @@ module Kitchen
           request_copy unless @record["copy_id"]
 
           copy = wait_for_instance(@record["copy_id"], "running")
+          verify_copy_ownership!(copy)
+          copy
+        end
+
+        def verify_copy_ownership!(copy)
           unless tagged?(copy, :source_copy) && copy.image_id == @record["capture_id"]
             raise Pending, "Cannot verify ownership of the preparation instance."
           end
-
-          copy
         end
 
         def request_copy
@@ -519,13 +523,13 @@ module Kitchen
           id = @record.fetch("copy_id")
           image = resolve_image(@name, id, :artifact, "artifact_id")
           unless image || @record["artifact_id"]
-            # A missing copy after submission does not prove CreateImage failed.
-            copy = @record["artifact_id_requested"] ? instance_data(id) : prepared_copy
-            unless copy && tagged?(copy, :source_copy) && copy.state.name == "stopped"
-              raise Pending, "The prepared copy must remain stopped for capture. Reconcile any pending image request."
+            submit_image(@name, id, :artifact, "artifact_id") do
+              # A missing copy after submission does not prove CreateImage failed.
+              copy = prepared_copy(uncertain_capture: @record["artifact_id_requested"])
+              unless copy.state.name == "stopped"
+                raise Pending, "The prepared copy must remain stopped for capture. Reconcile any pending image request."
+              end
             end
-
-            submit_image(@name, id, :artifact, "artifact_id")
           end
           report_artifact
           wait_for_image(@name, id, :artifact, "artifact_id")
@@ -552,6 +556,7 @@ module Kitchen
             end
           end
 
+          yield if block_given?
           save("#{field}_requested" => true)
           result = @client.create_image(**image_request(instance_id, name, role, @record["id"]))
           save(field => result.image_id)
@@ -609,7 +614,9 @@ module Kitchen
 
         def stop_instance(id, status)
           if status == "pending"
-            status = wait_for_instance(id, "running").state.name
+            running = wait_for_instance(id, "running")
+            yield running if block_given?
+            status = running.state.name
           end
           @client.stop_instances(instance_ids: [id]) if status == "running"
           wait_for_instance(id, "stopped")
@@ -680,10 +687,7 @@ module Kitchen
                    ]).reservations.flat_map(&:instances).first
                  end
           if copy
-            unless tagged?(copy, :source_copy) && copy.image_id == @record["capture_id"]
-              raise Pending, "Cannot verify ownership of the preparation instance for cleanup."
-            end
-
+            verify_copy_ownership!(copy)
             unless copy.state.name == "terminated"
               @client.terminate_instances(instance_ids: [copy.instance_id])
               wait_for_instance(copy.instance_id, "terminated")
