@@ -582,6 +582,19 @@ module Kitchen
         error.message.to_s.match?(/\bAMI\b/i)
       end
 
+      # Return a read-only status report for a previously published artifact.
+      def release_status(image_id)
+        require_relative "aws/ami_release_status"
+
+        client = ec2.client
+        unless client.respond_to?(:get_image_findings)
+          raise Kitchen::UserError, "Update aws-sdk-ec2 to a version with GetImageFindings support"
+        end
+
+        inspector = ec2.service_client(::Aws::Inspector2::Client)
+        Aws::AmiReleaseStatus.new(client, inspector).report(image_id)
+      end
+
       # Terminate the instance and clean up everything created alongside it.
       #
       # An instance that no longer exists is treated as success, since `kitchen
