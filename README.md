@@ -446,11 +446,11 @@ Licensed under the Apache License, Version 2.0. See [LICENSE](https://github.com
 
 ### AMI release status
 
-With a version of Test Kitchen that provides `release-status`, inspect an
+With a version of Test Kitchen that provides `kitchen publish status`, inspect an
 AMI after sharing it:
 
 ```sh
-kitchen release-status default-ubuntu --artifact-id=ami-0123456789abcdef0
+kitchen publish status default-ubuntu --artifact-id=ami-0123456789abcdef0
 ```
 
 The report uses the driver's configured AWS profile and region. It reads
