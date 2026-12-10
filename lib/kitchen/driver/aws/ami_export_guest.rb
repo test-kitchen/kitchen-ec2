@@ -1,7 +1,6 @@
 # frozen_string_literal: true
 # SPDX-License-Identifier: Apache-2.0
 
-require "digest" unless defined?(Digest)
 require "shellwords" unless defined?(Shellwords)
 require "timeout" unless defined?(Timeout)
 require "kitchen/state_file"
@@ -10,7 +9,7 @@ module Kitchen
   module Driver
     class Aws
       # Uses the project's SSH transport to probe the source and prepare its
-      # disposable copy. The project's script owns guest-specific sanitisation.
+      # disposable copy before capture.
       class AmiExportGuest
         PROBE = <<~'SH'
           set -eu
@@ -19,6 +18,13 @@ module Kitchen
           test "$VERSION_ID" = 24.04
           test "$(cloud-id)" = aws
           sudo -n true
+        SH
+
+        RESET_IDENTITY = <<~'SH'
+          set -eu
+          find /home /root \( -type f -o -type l \) \( -name authorized_keys -o -name authorized_keys2 \) -delete
+          rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub /var/lib/dbus/machine-id
+          cloud-init clean --logs --machine-id --seed
         SH
 
         CHECK_PREPARED = <<~'SH'
@@ -33,7 +39,7 @@ module Kitchen
           test ! -e /var/lib/cloud/instance
           test ! -L /var/lib/cloud/instance
           host_keys=$(find /etc/ssh -maxdepth 1 -name 'ssh_host_*_key*' -print -quit)
-          build_keys=$(find /home /root -type f \( -name authorized_keys -o -name authorized_keys2 \) -size +0c -print -quit)
+          build_keys=$(find /home /root \( -type f -o -type l \) \( -name authorized_keys -o -name authorized_keys2 \) -print -quit)
           test -z "$host_keys"
           test -z "$build_keys"
         SH
@@ -45,7 +51,7 @@ module Kitchen
           @state = state
         end
 
-        def validate_config(path)
+        def validate_config
           unless @instance.transport.name.casecmp?("ssh") && !@state[:password] && !@instance.transport[:password]
             raise AmiExport::Failed, "AMI export requires the SSH transport with key authentication."
           end
@@ -53,8 +59,6 @@ module Kitchen
           if @driver[:use_ssm_session_manager]
             raise AmiExport::Failed, "AMI export requires SSH access to the disposable copy without a Systems Manager instance profile."
           end
-
-          load_script(path)
         end
 
         def validate_running_source(source, timeout)
@@ -63,37 +67,46 @@ module Kitchen
           raise AmiExport::Failed, "The source must be Ubuntu 24.04 with the EC2 cloud-init datasource and passwordless sudo."
         end
 
-        def load_script(path)
-          unless path.is_a?(String) && !path.empty?
-            raise AmiExport::Failed, "Set driver.ami_export.prepare_script to a local shell script."
+        # Normalises declarative guest cleanup for execution and journal recovery.
+        #
+        # @param options [Hash] packages and paths to remove from the copy
+        # @return [Hash] validated cleanup options
+        def cleanup_options(options)
+          unless options.is_a?(Hash) && (options.keys.map(&:to_s) - %w{packages paths}).empty?
+            raise AmiExport::Failed, "driver.ami_export.cleanup must be a mapping of packages and paths."
           end
 
-          @script = File.expand_path(path, @kitchen_root)
-          unless File.file?(@script) && File.readable?(@script) && !File.empty?(@script)
-            raise AmiExport::Failed, "The preparation script must be a readable, non-empty local file."
+          options = options.transform_keys(&:to_s)
+          packages = options.fetch("packages", [])
+          paths = options.fetch("paths", [])
+          unless packages.is_a?(Array) && packages.all? { |package| package.is_a?(String) && package.match?(/\A[a-z0-9][a-z0-9+.-]*\z/) }
+            raise AmiExport::Failed, "AMI export cleanup packages must be a list of Debian package names."
           end
+          unless paths.is_a?(Array) && paths.all? { |path| valid_cleanup_path?(path) }
+            raise AmiExport::Failed, "AMI export cleanup paths must be absolute guest paths below a top-level directory."
+          end
+
+          { "packages" => packages.uniq, "paths" => paths.uniq }
         end
 
-        def script_digest
-          Digest::SHA256.file(@script).hexdigest
-        end
-
-        def prepare(copy, export_id, timeout)
-          path = "/tmp/kitchen-ami-#{export_id}"
+        # Removes temporary build material and resets identity on the copy.
+        #
+        # @param copy [::Aws::EC2::Types::Instance] disposable instance
+        # @param cleanup [Hash] validated cleanup options
+        # @param timeout [Numeric] remaining time for preparation
+        def prepare(copy, cleanup, timeout)
           Timeout.timeout(timeout) do
             connect(copy) do |connection|
               connection.wait_until_ready
               connection.execute("cloud-init status --wait")
               connection.execute(shell(PROBE))
               connection.execute("test \"$(cloud-init query instance_id)\" = #{Shellwords.escape(copy.instance_id)}")
-              connection.execute("mkdir -m 700 #{path}")
-              begin
-                connection.upload([@script], "#{path}/prepare")
-                connection.execute("sudo -n /bin/sh #{path}/prepare")
-                connection.execute("sudo -n #{shell(CHECK_PREPARED)}")
-              ensure
-                connection.execute("rm -rf -- #{path}")
-              end
+              packages = cleanup.fetch("packages")
+              paths = cleanup.fetch("paths")
+              connection.execute("sudo -n dpkg --purge #{Shellwords.join(packages)}") unless packages.empty?
+              connection.execute("sudo -n rm -rf -- #{Shellwords.join(paths)}") unless paths.empty?
+              connection.execute("sudo -n #{shell(RESET_IDENTITY)}")
+              connection.execute("sudo -n #{shell(CHECK_PREPARED)}")
             end
           end
         end
@@ -123,6 +136,13 @@ module Kitchen
         end
 
         private
+
+        def valid_cleanup_path?(path)
+          return false unless path.is_a?(String) && path.match?(%r{\A/[^[:cntrl:]]+\z})
+
+          components = path.split("/").reject(&:empty?)
+          components.length >= 2 && !components.intersect?(%w{. ..})
+        end
 
         def shell(code)
           "/bin/sh -c #{Shellwords.escape(code)}"

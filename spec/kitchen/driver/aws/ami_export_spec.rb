@@ -12,6 +12,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   let(:copy) { "i-5678" }
   let(:capture) { "ami-1234" }
   let(:artifact) { "ami-5678" }
+  let(:identity_reset) { /cloud-init.*clean/ }
   let(:name) { "provisioned-image" }
   let(:base) { "ami-0001" }
   let(:official_image) do
@@ -36,7 +37,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   let(:config) do
     {
       kitchen_root: @root, image_id: base, instance_type: "t3.micro", interface: "public",
-      ami_export: { name: name, prepare_script: "prepare.sh", timeout: 60 }
+      ami_export: { name: name, timeout: 60 }
     }
   end
   let(:driver) { described_class.new(config) }
@@ -58,7 +59,6 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     @writes = []
     @source_address = "192.0.2.1"
     @copy_address = "192.0.2.3"
-    File.write(File.join(@root, "prepare.sh"), "#!/bin/sh\nexit 0\n")
     state_file.write(state)
 
     allow(driver).to receive(:instance).and_return(instance)
@@ -157,15 +157,21 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     { image_id: id }
   end
 
+  def journal_path
+    Dir.glob(File.join(@root, ".kitchen", "ec2-exports", "*.json")).first
+  end
+
   def journal
-    JSON.parse(File.read(Dir.glob(File.join(@root, ".kitchen", "ec2-exports", "*.json")).first))
+    JSON.parse(File.read(journal_path))
   end
 
   it "restores a running source, cleans up copy resources, and hands off the exact AMI" do
     expect(driver.package(state)).to eq(artifact)
     expect(state_file.read).to eq(state.merge(hostname: "192.0.2.2"))
     expect(transport).to have_received(:connection).with(state.merge(hostname: "192.0.2.2"))
-    expect(connection).to have_received(:upload).with([File.join(@root, "prepare.sh")], %r{/prepare\z})
+    expect(connection).to have_received(:execute).with(identity_reset)
+    expect(connection).not_to have_received(:upload)
+    expect(connection).not_to have_received(:execute).with(/dpkg --purge/)
     expect(@power).to eq(source => "running", copy => "terminated")
     expect(@images.keys).to eq([name])
     expect(@snapshots.map { |snapshot| snapshot[:snapshot_id] }).to eq(["snap-#{artifact}"])
@@ -265,7 +271,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
       end
 
       it "does not contact Inspector when exporting fails" do
-        allow(connection).to receive(:upload).and_raise(Kitchen::Transport::TransportFailed, "upload failed")
+        allow(connection).to receive(:execute).with(identity_reset).and_raise(Kitchen::Transport::TransportFailed, "identity reset failed")
 
         expect { driver.publish(state) }.to raise_error(Kitchen::UserError)
         expect(inspector.api_requests).to be_empty
@@ -273,9 +279,98 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     end
   end
 
+  it "runs declarative cleanup on the disposable guest before resetting identity" do
+    config[:ami_export][:cleanup] = { packages: %w{cinc chef}, paths: ["/var/tmp/kitchen build", "/etc/chef"] }
+    commands = []
+    allow(connection).to receive(:execute) { |command| commands << command }
+
+    expect(driver.package(state)).to eq(artifact)
+    identity_check = commands.index { |command| command.include?("cloud-init query instance_id") }
+    remove_packages = commands.index("sudo -n dpkg --purge cinc chef")
+    remove_paths = commands.index("sudo -n rm -rf -- /var/tmp/kitchen\\ build /etc/chef")
+    reset = commands.index { |command| identity_reset.match?(command) }
+    expect([identity_check, remove_packages, remove_paths, reset]).to eq((identity_check..reset).to_a)
+    expect(connection).not_to have_received(:upload)
+  end
+
+  it "uses configured ownership tags throughout export and cleanup" do
+    config[:ami_export][:ownership_tags] = {
+      export_id_key: "example:attempt", role_key: "example:purpose",
+      artifact: "release-image", source_copy: "temporary", lock: "mutex"
+    }
+
+    expect(driver.package(state)).to eq(artifact)
+    attempt = journal.fetch("id")
+    key_pair_request = @writes.assoc(:create_key_pair).last
+    expect(key_pair_request[:tag_specifications].first[:tags]).to contain_exactly(
+      { key: "example:attempt", value: attempt }, { key: "example:purpose", value: "mutex" }
+    )
+    expect(@images.fetch(name).fetch(:tags)).to contain_exactly(
+      { key: "example:attempt", value: attempt }, { key: "example:purpose", value: "release-image" }
+    )
+    expect(@copy_tags).to include(key: "example:purpose", value: "temporary")
+    expect(@images.keys).to eq([name])
+    expect(@snapshots.map { |snapshot| snapshot[:snapshot_id] }).to eq(["snap-#{artifact}"])
+  end
+
+  it "rejects ownership tags with duplicate keys before making cloud changes" do
+    config[:ami_export][:ownership_tags] = { export_id_key: "example:id", role_key: "example:id" }
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /distinct.*keys/)
+    expect(client.api_requests).to be_empty
+  end
+
+  it "rejects tag values that EC2 would interpret as filter patterns" do
+    config[:ami_export][:ownership_tags] = { source_copy: "copy*metadata" }
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /without wildcard characters/)
+    expect(client.api_requests).to be_empty
+  end
+
+  it "rejects unsafe cleanup paths before making cloud changes" do
+    config[:ami_export][:cleanup] = { paths: ["/var/.."] }
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /absolute guest paths/)
+    expect(client.api_requests).to be_empty
+  end
+
+  it "does not change the ownership tags or preparation options of an in-flight export" do
+    @lose_capture_response = true
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    requests = client.api_requests.size
+
+    config[:ami_export][:ownership_tags] = { artifact: "release-image" }
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /original ownership tag settings/)
+    config[:ami_export].delete(:ownership_tags)
+    config[:ami_export][:cleanup] = { packages: ["cinc"] }
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /original cleanup settings/)
+    expect(client.api_requests.size).to eq(requests)
+  end
+
+  it "requires a new AMI name when cleanup changes after publishing" do
+    expect(driver.package(state)).to eq(artifact)
+    config[:ami_export][:cleanup] = { packages: ["cinc"] }
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /different cleanup settings.*new AMI name/)
+    expect(@images.keys).to eq([name])
+  end
+
+  it "keeps a legacy attempt pending if it has not completed guest preparation" do
+    @lose_capture_response = true
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    legacy = journal.merge("prepare_sha256" => "old-script-digest")
+    legacy.delete("cleanup")
+    legacy.delete("ownership_tags")
+    File.write(journal_path, JSON.generate(legacy))
+    requests = client.api_requests.size
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /older export.*driver version/)
+    expect(client.api_requests.size).to eq(requests)
+  end
+
   it "generates valid shell for the guest validation commands" do
     guest = Kitchen::Driver::Aws::AmiExportGuest
-    [guest::PROBE, guest::CHECK_PREPARED].each do |command|
+    [guest::PROBE, guest::RESET_IDENTITY, guest::CHECK_PREPARED].each do |command|
       _, error, status = Open3.capture3("/bin/sh", "-n", stdin_data: command)
       expect(status.success?).to be(true), error
     end
@@ -337,7 +432,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   it "refuses to run preparation when the SSH target identifies as another instance" do
     allow(connection).to receive(:execute).with(/cloud-init query instance_id/).and_raise(Kitchen::Transport::SshFailed, "wrong guest")
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Preparation failed/)
-    expect(connection).not_to have_received(:upload)
+    expect(connection).not_to have_received(:execute).with(identity_reset)
     expect(@power).to eq(source => "running", copy => "terminated")
   end
 
@@ -348,7 +443,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   end
 
   it "cleans up and records a terminal failure when preparation fails" do
-    allow(connection).to receive(:execute).with(%r{sudo -n /bin/sh /tmp}).and_raise(Kitchen::Transport::SshFailed, "failed")
+    allow(connection).to receive(:execute).with(identity_reset).and_raise(Kitchen::Transport::SshFailed, "failed")
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Preparation failed/)
     expect(@power).to eq(source => "running", copy => "terminated")
     expect(@images).to be_empty
@@ -418,7 +513,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   end
 
   it "cleans up the source capture if the prepared copy is terminated" do
-    allow(connection).to receive(:upload) { @power[copy] = "terminated" }
+    allow(connection).to receive(:execute).with(identity_reset) { @power[copy] = "terminated" }
 
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /prepared instance .* is gone/)
     expect(@images).to be_empty
@@ -434,7 +529,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
 
       { reservations: [{ owner_id: account, instances: [server_data(id)] }] }
     end)
-    allow(connection).to receive(:upload) { @copy_gone = true }
+    allow(connection).to receive(:execute).with(identity_reset) { @copy_gone = true }
 
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /prepared instance .* is gone/)
     expect(@images).to be_empty
@@ -483,7 +578,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
   end
 
   it "does not deregister a destination that another actor creates during preparation" do
-    allow(connection).to receive(:upload) do
+    allow(connection).to receive(:execute).with(identity_reset) do
       @images[name] = { name: name, image_id: "ami-9999", owner_id: account }
     end
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /occupied by an unrelated image/)

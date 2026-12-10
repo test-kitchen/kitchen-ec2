@@ -438,48 +438,76 @@ No driver configuration changes are needed.
 
 ## Export a provisioned instance as a private AMI
 
-Use `kitchen package INSTANCE` with Test Kitchen 4.2.1. On Core versions with
-the snapshot command, use `kitchen snapshot export INSTANCE`. Export supports
-Canonical Ubuntu Server 24.04 LTS in the commercial AWS partition, one EBS
-root disk, and SSH key authentication with passwordless sudo. Use an on-demand VPC instance with
-default tenancy, one network interface, and no instance store.
+Use `kitchen publish INSTANCE` after verifying an instance, or
+`kitchen build INSTANCE` to recreate, verify, publish, and clean up in one
+command. With Test Kitchen 4.2.1, use `kitchen package INSTANCE` to export a
+provisioned instance.
+
+Export supports Canonical Ubuntu Server 24.04 LTS in the commercial AWS
+partition, one EBS root disk, and SSH key authentication with passwordless
+sudo. Use an on-demand VPC instance with default tenancy, one network
+interface, and no instance store.
 
 ```yaml
 driver:
   name: ec2
   ami_export:
     name: app-ubuntu-24.04-v1
-    prepare_script: prepare-ami.sh
     timeout: 1800
 ```
 
-Set an explicit AMI name that is unused in the account and Region. The
-script path is relative to the Kitchen project. Kitchen uploads the script
-to the disposable copy and runs it with `sudo -n /bin/sh`. The copy uses the
-source subnet, security groups and existing on-disk SSH access. It launches
-without source user data or an instance profile. Keep the source reachable
-over SSH so Kitchen can check it after a restart. You can connect through
-an EC2 Instance Connect Endpoint. Session Manager transport requires an
-instance profile on the copy and is unsupported for AMI export.
+Set an explicit AMI name that is unused in the account and Region. The copy
+uses the source subnet, security groups and existing on-disk SSH access. It
+launches without source user data or an instance profile. Keep the source
+reachable over SSH so Kitchen can check it after a restart. You can connect
+through an EC2 Instance Connect Endpoint. Session Manager transport requires
+an instance profile on the copy and is unsupported for AMI export.
 
-Your script must remove build access and identity while preserving the
-software and configuration you want to distribute. This example assumes the
-stock Ubuntu login layout. Include any additional users, authorised-key
-locations, application credentials, and application state in your script
-as appropriate to your project.
+Kitchen verifies that the SSH session reached the disposable copy before it
+changes the guest. It removes the standard Ubuntu authorised keys and SSH host
+keys, resets machine identity, and cleans cloud-init's instance state. Use
+`cleanup` to purge build-only Debian packages and remove build files from
+explicit paths on the copy:
 
-```sh
-#!/bin/sh
-set -eu
-find /home /root -type f \( -name authorized_keys -o -name authorized_keys2 \) -delete
-rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
-rm -f /var/lib/dbus/machine-id
-cloud-init clean --logs --machine-id --seed
+```yaml
+driver:
+  name: ec2
+  ami_export:
+    name: app-ubuntu-24.04-v1
+    cleanup:
+      packages: [cinc]
+      paths:
+        - /var/tmp/kitchen-build
+        - /etc/cinc
 ```
 
-Let the script exit successfully with the copy running. The driver shuts the
-copy down before taking its image. A running source is restarted once EC2 has
-started its root snapshot. A source that started stopped stays stopped.
+Package and path lists default to empty. Keep runtime packages and files out of
+these lists. Include any additional build credentials and files your project
+creates, and verify the application on a fresh instance from the published AMI.
+Use a new AMI name when changing cleanup for an image that already exists.
+
+Kitchen tags the resources it creates so it can identify them during retries
+and cleanup. Override any of these defaults under `ownership_tags` to match
+your account's tag conventions and IAM policy. Tag keys and role values
+must be distinct within their respective groups and cannot contain wildcard
+characters.
+
+```yaml
+driver:
+  name: ec2
+  ami_export:
+    name: app-ubuntu-24.04-v1
+    ownership_tags:
+      export_id_key: "test-kitchen:export-id"
+      role_key: "test-kitchen:export-role"
+      artifact: artifact
+      source_copy: source-copy
+      lock: lock
+```
+
+The driver shuts the prepared copy down before taking its image. It restarts
+a running source once EC2 has started its root snapshot and leaves a stopped
+source stopped.
 
 The export identity needs EC2 describes for instances, instance types,
 subnets, images, snapshots, volumes and key pairs. Allow `StopInstances`
@@ -500,8 +528,10 @@ The AMI and its backing snapshot remain in the account after destroying the
 source. Retire the image through EC2 and remove backing snapshots after
 checking whether another AMI still uses them.
 
-After an interruption or timeout, run the same export with the same name
-and preparation script. Keep the export journal under
+After an interruption or timeout, run the same export with the same name,
+ownership tags and cleanup settings. If an older export is still waiting for
+guest preparation, use the driver version that started it to recover it.
+Keep the export journal under
 `.kitchen/ec2-exports/` alongside the project. If an export failed
 definitively, request another attempt with a new name. Keep the journal
 while recovery is pending. It identifies the resources that Kitchen can
@@ -518,7 +548,6 @@ driver:
   name: ec2
   ami_export:
     name: app-ubuntu-24.04-v1
-    prepare_script: prepare-ami.sh
     inspector_scan: true
 ```
 

@@ -16,11 +16,14 @@ module Kitchen
       # Creates an AMI from a disposable copy and checkpoints cloud operations
       # before submitting them so the same export can be resumed.
       class AmiExport
-        EXPORT_TAG = "test-kitchen:export-id"
-        ROLE_TAG = "test-kitchen:export-role"
-        FINAL = "artifact"
+        DEFAULT_OWNERSHIP_TAGS = {
+          "export_id_key" => "test-kitchen:export-id",
+          "role_key" => "test-kitchen:export-role",
+          "artifact" => "artifact",
+          "source_copy" => "source-copy",
+          "lock" => "lock",
+        }.freeze
         UBUNTU_DESCRIPTION = "Test Kitchen export of Ubuntu 24.04 LTS"
-        CAPTURE = "source-copy"
         FAILED_IMAGE_STATES = %w{failed error invalid deregistered}.freeze
         REJECTED_COPY_LAUNCH_CODES = %w{
           InstanceLimitExceeded VcpuLimitExceeded InvalidGroupNotFound InvalidSubnetIDNotFound
@@ -57,7 +60,11 @@ module Kitchen
             ssl_ca_bundle: @client.config.ssl_ca_bundle, stub_responses: @client.config.stub_responses).get_caller_identity.account
           with_journal do
             @record = File.exist?(@journal_path) ? JSON.parse(File.read(@journal_path)) : nil
-            start_attempt if @record.nil? || new_attempt?
+            if @record.nil? || new_attempt?
+              start_attempt
+            else
+              validate_resume_settings
+            end
             resume
           rescue Failed, Pending, ::Aws::Errors::ServiceError, Seahorse::Client::NetworkingError,
             Kitchen::Transport::TransportFailed, Timeout::Error, Interrupt => error
@@ -95,9 +102,59 @@ module Kitchen
             raise Failed, "driver.ami_export.timeout must be a positive number of seconds."
           end
 
+          @ownership_tags = ownership_tags
+          @cleanup = @guest.cleanup_options(@settings.fetch(:cleanup, {}))
+          if @settings.key?(:prepare_script)
+            raise Failed, "Remove driver.ami_export.prepare_script. Kitchen prepares the image and accepts optional cleanup settings."
+          end
+
           unless ::Aws::EC2::Types::Image.members.include?(:source_instance_id)
             raise Failed, "AMI export needs an AWS SDK that reports the source instance of an AMI."
           end
+        end
+
+        def ownership_tags
+          overrides = @settings.fetch(:ownership_tags, {})
+          unless overrides.is_a?(Hash) && (overrides.keys.map(&:to_s) - DEFAULT_OWNERSHIP_TAGS.keys).empty?
+            raise Failed, "driver.ami_export.ownership_tags must contain only the supported tag settings."
+          end
+
+          tags = DEFAULT_OWNERSHIP_TAGS.merge(overrides.transform_keys(&:to_s))
+          keys = tags.values_at("export_id_key", "role_key")
+          roles = tags.values_at("artifact", "source_copy", "lock")
+          unless distinct_tag_strings?(keys, 127) && keys.none? { |key| key.start_with?("aws:") } &&
+              distinct_tag_strings?(roles, 256)
+            raise Failed, "AMI export ownership tags need distinct, non-empty keys and role values without wildcard characters."
+          end
+
+          tags
+        end
+
+        def distinct_tag_strings?(values, limit)
+          values.uniq.size == values.size && values.all? do |value|
+            value.is_a?(String) && !value.strip.empty? && value.length <= limit && !value.match?(/[?*\\]/)
+          end
+        end
+
+        def validate_resume_settings
+          unless @ownership_tags == @record.fetch("ownership_tags", DEFAULT_OWNERSHIP_TAGS)
+            raise Pending, "Restore the original ownership tag settings before resuming this export."
+          end
+
+          if @record["prepare_sha256"] && !@record["prepared"] && %w{capture prepare}.include?(@record["phase"])
+            raise Pending, "Resume this older export with the driver version and configuration that started it."
+          end
+
+          return if @record["phase"] == "failed"
+
+          saved_cleanup = @record.fetch("cleanup") { @guest.cleanup_options({}) }
+          return if @cleanup == saved_cleanup
+
+          if @record["phase"] == "ready"
+            raise Failed, "This AMI was prepared with different cleanup settings. Use a new AMI name."
+          end
+
+          raise Pending, "Restore the original cleanup settings before resuming this export."
         end
 
         def configure_inspector_scan
@@ -140,19 +197,19 @@ module Kitchen
 
           disk = validate_source(source)
           check_name!(@name)
-          @guest.validate_config(@settings[:prepare_script])
+          @guest.validate_config
           id = SecureRandom.uuid
           capture_name = "test-kitchen-copy-#{id}"
-          dry_run(:create_image, **image_request(@source_id, capture_name, CAPTURE, id))
+          dry_run(:create_image, **image_request(@source_id, capture_name, :source_copy, id))
           options = copy_options(source, disk.volume_id)
           dry_run(:run_instances, **build_copy_request(options, source.image_id, id))
           dry_run(:create_key_pair, key_name: lock_name, key_type: "ed25519",
-            tag_specifications: [tag_spec("key-pair", "lock", id)])
+            tag_specifications: [tag_spec("key-pair", :lock, id)])
           @record = {
             "id" => id, "owner" => owner, "region" => @region, "source" => @source_id,
             "source_power" => source.state.name, "source_volume" => disk.volume_id,
             "name" => @name, "capture_name" => capture_name,
-            "prepare_sha256" => @guest.script_digest, "copy_options" => options,
+            "ownership_tags" => @ownership_tags, "cleanup" => @cleanup, "copy_options" => options,
             "phase" => "capture"
           }
           save
@@ -242,14 +299,14 @@ module Kitchen
               # The key is only a uniquely named EC2 resource used as a mutex.
               # Its generated private material is discarded and never used.
               @client.create_key_pair(key_name: lock_name, key_type: "ed25519",
-                tag_specifications: [tag_spec("key-pair", "lock")])
+                tag_specifications: [tag_spec("key-pair", :lock)])
             rescue ::Aws::EC2::Errors::InvalidKeyPairDuplicate
               # Account/Region lock may have been acquired by another project.
             end
             pair = poll("the EC2 source lock") { find_lock }
           end
 
-          unless tagged?(pair, "lock")
+          unless tagged?(pair, :lock)
             raise Pending, "EC2 source lock #{lock_name} belongs to another export."
           end
 
@@ -271,17 +328,17 @@ module Kitchen
               raise Pending, "The originally stopped source changed power state outside this export."
             end
 
-            image = resolve_image(@record["capture_name"], @source_id, CAPTURE, "capture_id")
+            image = resolve_image(@record["capture_name"], @source_id, :source_copy, "capture_id")
             unless image || @record["capture_id"]
               save("restore_source" => @record["source_power"] == "running")
               stop_instance(@source_id, source.state.name)
               save("source_stop_confirmed" => true) if @record["restore_source"]
-              submit_image(@record["capture_name"], @source_id, CAPTURE, "capture_id")
+              submit_image(@record["capture_name"], @source_id, :source_copy, "capture_id")
             end
             poll("the source root snapshot") do
-              image = resolve_image(@record["capture_name"], @source_id, CAPTURE, "capture_id")
+              image = resolve_image(@record["capture_name"], @source_id, :source_copy, "capture_id")
               ensure_image_state!(image)
-              snapshot = tagged_snapshots(CAPTURE).find { |item| item.volume_id == @record["source_volume"] }
+              snapshot = tagged_snapshots(:source_copy).find { |item| item.volume_id == @record["source_volume"] }
               if snapshot&.state == "error"
                 raise Failed, "Source snapshot #{snapshot.snapshot_id} failed."
               end
@@ -295,7 +352,7 @@ module Kitchen
             restore_source if @record["restore_source"]
           end
 
-          wait_for_image(@record["capture_name"], @source_id, CAPTURE, "capture_id")
+          wait_for_image(@record["capture_name"], @source_id, :source_copy, "capture_id")
         end
 
         def check_source_disk!(source, owner)
@@ -354,19 +411,14 @@ module Kitchen
           end
 
           unless @record["prepared"]
-            @guest.load_script(@settings[:prepare_script])
-            if @guest.script_digest != @record["prepare_sha256"]
-              raise Pending, "Restore the original preparation script to resume the export."
-            end
-
             check_name!(@name)
             copy = launch_copy
             dry_run(:stop_instances, instance_ids: [copy.instance_id])
             dry_run(:terminate_instances, instance_ids: [copy.instance_id])
-            dry_run(:create_image, **image_request(copy.instance_id, @name, FINAL, @record["id"]))
+            dry_run(:create_image, **image_request(copy.instance_id, @name, :artifact, @record["id"]))
             save("prepare_started" => true)
             begin
-              @guest.prepare(copy, @record["id"], remaining)
+              @guest.prepare(copy, @cleanup, remaining)
             rescue StandardError => error
               raise Failed, "Preparation failed on #{copy.instance_id} (#{error.class})."
             end
@@ -394,7 +446,7 @@ module Kitchen
           request_copy unless @record["copy_id"]
 
           copy = wait_for_instance(@record["copy_id"], "running")
-          unless tagged?(copy, CAPTURE) && copy.image_id == @record["capture_id"]
+          unless tagged?(copy, :source_copy) && copy.image_id == @record["capture_id"]
             raise Pending, "Cannot verify ownership of the preparation instance."
           end
 
@@ -452,31 +504,31 @@ module Kitchen
               associate_public_ip_address: options.fetch(:public_ip), delete_on_termination: true
             }],
             block_device_mappings: [{ device_name: options.fetch(:root), ebs: ebs }],
-            tag_specifications: %w{instance volume network-interface}.map { |type| tag_spec(type, CAPTURE, export_id) }
+            tag_specifications: %w{instance volume network-interface}.map { |type| tag_spec(type, :source_copy, export_id) }
           }
         end
 
         def capture_artifact
           id = @record.fetch("copy_id")
-          image = resolve_image(@name, id, FINAL, "artifact_id")
+          image = resolve_image(@name, id, :artifact, "artifact_id")
           unless image || @record["artifact_id"]
             # A missing copy after submission does not prove CreateImage failed.
             copy = @record["artifact_id_requested"] ? instance_data(id) : prepared_copy
-            unless copy && tagged?(copy, CAPTURE) && copy.state.name == "stopped"
+            unless copy && tagged?(copy, :source_copy) && copy.state.name == "stopped"
               raise Pending, "The prepared copy must remain stopped for capture. Reconcile any pending image request."
             end
 
-            submit_image(@name, id, FINAL, "artifact_id")
+            submit_image(@name, id, :artifact, "artifact_id")
           end
           report_artifact
-          wait_for_image(@name, id, FINAL, "artifact_id")
+          wait_for_image(@name, id, :artifact, "artifact_id")
           save("phase" => "cleanup")
         end
 
         def image_request(instance_id, name, role, export_id)
           {
             instance_id: instance_id, name: name, no_reboot: true,
-            description: role == FINAL ? UBUNTU_DESCRIPTION : "Test Kitchen temporary source copy",
+            description: role == :artifact ? UBUNTU_DESCRIPTION : "Test Kitchen temporary source copy",
             tag_specifications: %w{image snapshot}.map { |type| tag_spec(type, role, export_id) }
           }
         end
@@ -588,7 +640,7 @@ module Kitchen
 
         def complete
           pair = find_lock
-          @client.delete_key_pair(key_pair_id: pair.key_pair_id) if pair && tagged?(pair, "lock")
+          @client.delete_key_pair(key_pair_id: pair.key_pair_id) if pair && tagged?(pair, :lock)
           if @record["failure"]
             save("phase" => "failed")
             raise Failed, @record["failure"]
@@ -600,7 +652,7 @@ module Kitchen
         end
 
         def confirmed_artifact
-          image = resolve_image(@name, @record["copy_id"], FINAL, "artifact_id")
+          image = resolve_image(@name, @record["copy_id"], :artifact, "artifact_id")
           unless ready_image?(image)
             raise Pending, "The recorded artifact is no longer visible as a private, available AMI."
           end
@@ -617,11 +669,11 @@ module Kitchen
                  else
                    @client.describe_instances(filters: [
                      { name: "client-token", values: [@record["id"]] },
-                     *tag_filters(CAPTURE),
+                     *tag_filters(:source_copy),
                    ]).reservations.flat_map(&:instances).first
                  end
           if copy
-            unless tagged?(copy, CAPTURE) && copy.image_id == @record["capture_id"]
+            unless tagged?(copy, :source_copy) && copy.image_id == @record["capture_id"]
               raise Pending, "Cannot verify ownership of the preparation instance for cleanup."
             end
 
@@ -634,7 +686,8 @@ module Kitchen
           end
 
           poll("preparation volumes to be deleted") do
-            volumes = @client.describe_volumes(filters: tag_filters(CAPTURE)).flat_map(&:volumes)
+            volumes = @client.describe_volumes(filters: tag_filters(:source_copy)).flat_map(&:volumes)
+              .select { |volume| tagged?(volume, :source_copy) }
             volumes.each do |volume|
               @client.delete_volume(volume_id: volume.volume_id) if %w{available error}.include?(volume.state)
             rescue ::Aws::EC2::Errors::InvalidVolumeNotFound
@@ -651,12 +704,12 @@ module Kitchen
 
           name = @record.fetch("capture_name")
           image = if @record["capture_id"]
-                    resolve_image(name, @source_id, CAPTURE, "capture_id")
+                    resolve_image(name, @source_id, :source_copy, "capture_id")
                   else
-                    poll("AMI #{name} ownership before cleanup") { resolve_image(name, @source_id, CAPTURE, "capture_id") }
+                    poll("AMI #{name} ownership before cleanup") { resolve_image(name, @source_id, :source_copy, "capture_id") }
                   end
           @client.deregister_image(image_id: image.image_id) if image
-          cleanup_snapshots(CAPTURE)
+          cleanup_snapshots(:source_copy)
           save("capture_cleaned" => true)
         end
 
@@ -664,7 +717,7 @@ module Kitchen
           return unless @record["failed_artifact"]
           return if @record["failed_artifact_cleaned"]
 
-          image = resolve_image(@name, @record["copy_id"], FINAL, "artifact_id")
+          image = resolve_image(@name, @record["copy_id"], :artifact, "artifact_id")
           if image
             unless FAILED_IMAGE_STATES.include?(image.state) && !image.public
               raise Pending, "The failed artifact has changed in EC2. Check its state before retrying cleanup."
@@ -672,7 +725,7 @@ module Kitchen
 
             @client.deregister_image(image_id: image.image_id)
           end
-          cleanup_snapshots(FINAL)
+          cleanup_snapshots(:artifact)
           save("failed_artifact_cleaned" => true)
         end
 
@@ -696,20 +749,22 @@ module Kitchen
 
         def tag_spec(type, role, export_id = @record["id"])
           { resource_type: type, tags: [
-            { key: EXPORT_TAG, value: export_id }, { key: ROLE_TAG, value: role }
+            { key: @ownership_tags.fetch("export_id_key"), value: export_id },
+            { key: @ownership_tags.fetch("role_key"), value: @ownership_tags.fetch(role.to_s) },
           ] }
         end
 
         def tag_filters(role)
           [
-            { name: "tag:#{EXPORT_TAG}", values: [@record["id"]] },
-            { name: "tag:#{ROLE_TAG}", values: [role] },
+            { name: "tag:#{@ownership_tags.fetch("export_id_key")}", values: [@record["id"]] },
+            { name: "tag:#{@ownership_tags.fetch("role_key")}", values: [@ownership_tags.fetch(role.to_s)] },
           ]
         end
 
         def tagged?(resource, role)
           tags = resource.tags.to_h { |tag| [tag.key, tag.value] }
-          tags[EXPORT_TAG] == @record["id"] && tags[ROLE_TAG] == role
+          tags[@ownership_tags.fetch("export_id_key")] == @record["id"] &&
+            tags[@ownership_tags.fetch("role_key")] == @ownership_tags.fetch(role.to_s)
         end
 
         def dry_run(action, **options)
