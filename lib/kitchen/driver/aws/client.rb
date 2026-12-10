@@ -34,9 +34,9 @@ module Kitchen
         # Configure the AWS SDK for this driver's connection settings.
         #
         # These settings are applied to the SDK's process-wide configuration
-        # rather than held on this object, so clients built later pick them up.
-        # A nil retry limit is omitted rather than written, so that the SDK's
-        # own default survives.
+        # rather than held on this object. The EC2 client resolves them on
+        # first use. The resource interface and other AWS services share that
+        # client's connection settings. A nil retry limit preserves the SDK default.
         #
         # @param region [String] the AWS region, e.g. "us-west-2"
         # @param profile_name [String] shared credentials profile to use
@@ -100,12 +100,31 @@ module Kitchen
           @client ||= ::Aws::EC2::Client.new
         end
 
+        # Build a service client using the same resolved settings as EC2.
+        #
+        # @param service [Class] the AWS SDK service client class
+        # @return [Seahorse::Client::Base] the configured service client
+        def service_client(service)
+          settings = client.config
+          service.new(
+            region: settings.region,
+            credentials: settings.credentials,
+            http_proxy: settings.http_proxy,
+            ssl_verify_peer: settings.ssl_verify_peer,
+            ssl_ca_bundle: settings.ssl_ca_bundle,
+            retry_limit: settings.retry_limit,
+            retry_mode: settings.retry_mode,
+            max_attempts: settings.max_attempts,
+            stub_responses: settings.stub_responses
+          )
+        end
+
         # The EC2 resource interface, for working with instances and images as
         # objects rather than raw API responses.
         #
         # @return [Aws::EC2::Resource]
         def resource
-          @resource ||= ::Aws::EC2::Resource.new
+          @resource ||= ::Aws::EC2::Resource.new(client: client)
         end
       end
     end

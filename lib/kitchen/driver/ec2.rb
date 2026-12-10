@@ -490,10 +490,7 @@ module Kitchen
           raise Kitchen::UserError, "Update aws-sdk-ec2 to a version with GetImageFindings support"
         end
 
-        settings = client.config
-        inspector = ::Aws::Inspector2::Client.new(region: settings.region, credentials: settings.credentials,
-          http_proxy: settings.http_proxy, ssl_verify_peer: settings.ssl_verify_peer,
-          ssl_ca_bundle: settings.ssl_ca_bundle, retry_limit: settings.retry_limit)
+        inspector = ec2.service_client(::Aws::Inspector2::Client)
         Aws::AmiReleaseStatus.new(client, inspector).report(image_id)
       end
 

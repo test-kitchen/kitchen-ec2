@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require "kitchen"
+require "kitchen/driver/ec2"
 require "aws-sdk-ec2"
 require "kitchen/driver/aws/ami_release_status"
 
@@ -67,5 +67,34 @@ RSpec.describe Kitchen::Driver::Aws::AmiReleaseStatus do
   it "does not label an inaccessible scan unscanned" do
     inspector.stub_responses(:list_on_demand_scans, "AccessDeniedException")
     expect(report).to include(scan: a_hash_including(status: "unknown", history_error: "AccessDeniedException"), findings: nil)
+  end
+end
+
+RSpec.describe Kitchen::Driver::Ec2, "#release_status" do
+  let(:ami) { "ami-0123456789abcdef0" }
+
+  it "reads history with the resolved EC2 session and makes no scan request" do
+    credentials = ::Aws::Credentials.new("key", "secret", "session")
+    client = ::Aws::EC2::Client.new(region: "eu-west-2", credentials:, stub_responses: true,
+      http_proxy: "http://proxy.example.com:8080", retry_mode: "standard", max_attempts: 4)
+    client.stub_responses(:describe_images, images: [{ image_id: ami, state: "available", public: false }])
+    aws_client = Kitchen::Driver::Aws::Client.new("us-east-1")
+    allow(aws_client).to receive(:client).and_return(client)
+    driver = described_class.new({})
+    allow(driver).to receive(:ec2).and_return(aws_client)
+
+    inspector = nil
+    allow(::Aws::Inspector2::Client).to receive(:new).and_wrap_original do |constructor, **options|
+      inspector = constructor.call(**options)
+    end
+
+    report = driver.release_status(ami)
+
+    expect(report[:artifact]).to include(id: ami, location: "eu-west-2")
+    expect(inspector.config.credentials).to equal(credentials)
+    expect(inspector.config.region).to eq("eu-west-2")
+    expect(inspector.config.http_proxy).to eq(client.config.http_proxy)
+    expect(inspector.config.max_attempts).to eq(4)
+    expect(inspector.api_requests.map { |request| request[:operation_name] }).to eq([:list_on_demand_scans])
   end
 end
