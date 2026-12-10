@@ -12,6 +12,7 @@
 # limitations under the License.
 
 require "kitchen/driver/ec2"
+require "aws-sdk-sts"
 
 RSpec.describe Kitchen::Driver::Aws::Client do
   subject(:wrapper) { described_class.new("us-west-2") }

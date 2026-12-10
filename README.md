@@ -592,3 +592,23 @@ Bug reports and pull requests are welcome on [GitHub](https://github.com/test-ki
 ## License
 
 Licensed under the Apache License, Version 2.0. See [LICENSE](https://github.com/test-kitchen/kitchen-ec2/blob/main/LICENSE) for details.
+
+### AMI release status
+
+With a version of Test Kitchen that provides `kitchen publish status`, inspect an
+AMI after sharing it:
+
+```sh
+kitchen publish status default-ubuntu --artifact-id=ami-0123456789abcdef0
+```
+
+The report uses the driver's configured AWS profile and region. It reads
+EC2 image metadata, launch permissions, and findings, plus Inspector
+on-demand scan history. It groups findings by the packages Inspector
+identifies and links to CVE records for follow-up. Use a profile
+with `ec2:DescribeImages`, `ec2:DescribeImageAttribute`,
+`ec2:GetImageFindings`, and `inspector2:ListOnDemandScans` access.
+The report uses only read APIs. Add `--json` to see the structured report,
+including any scores and timestamps Inspector returned. Inspector's AMI
+findings may list only a subset of affected packages and omit fixed versions.
+Use the linked advisories for the full remediation details.
