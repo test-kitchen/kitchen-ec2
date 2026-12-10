@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+# SPDX-License-Identifier: Apache-2.0
 
 require "aws-sdk-ec2"
 require "aws-sdk-sts"
@@ -21,7 +22,12 @@ module Kitchen
         UBUNTU_DESCRIPTION = "Test Kitchen export of Ubuntu 24.04 LTS"
         CAPTURE = "source-copy"
         FAILED_IMAGE_STATES = %w{failed error invalid deregistered}.freeze
+        REJECTED_COPY_LAUNCH_CODES = %w{
+          InstanceLimitExceeded VcpuLimitExceeded InvalidGroupNotFound InvalidSubnetIDNotFound
+          InvalidParameterValue InvalidParameterCombination UnauthorizedOperation
+        }.freeze
         POLL_INTERVAL = 5
+        # Canonical publishes official Ubuntu AMIs under this owner in the commercial partition.
         CANONICAL = "099720109477"
 
         class Failed < Kitchen::UserError; end
@@ -38,6 +44,10 @@ module Kitchen
           @guest = AmiExportGuest.new(driver, instance, @kitchen_root, state)
         end
 
+        # Reconciles an export from the journal, then hands off the private AMI.
+        #
+        # @param publish [Boolean] whether to run the configured Inspector scan
+        # @return [String] the available AMI ID
         def call(publish: false)
           validate_settings
           configure_inspector_scan if publish
@@ -363,17 +373,25 @@ module Kitchen
             save("prepared" => true)
           end
 
-          stop_instance(@record.fetch("copy_id"), instance_data(@record["copy_id"]).state.name)
+          copy = prepared_copy
+          stop_instance(copy.instance_id, copy.state.name)
           save("phase" => "image")
         end
 
-        def launch_copy
-          unless @record["copy_id"]
-            save("copy_requested" => true)
-            options = @record.fetch("copy_options").transform_keys(&:to_sym)
-            response = @client.run_instances(**build_copy_request(options, @record.fetch("capture_id"), @record["id"]))
-            save("copy_id" => response.instances.first.instance_id)
+        def prepared_copy
+          id = @record.fetch("copy_id")
+          copy = instance_data(id, missing: :fail)
+          raise Pending, "The prepared instance #{id} is not visible yet." unless copy
+
+          if %w{shutting-down terminated}.include?(copy.state.name)
+            raise Failed, "The prepared instance #{id} is gone."
           end
+
+          copy
+        end
+
+        def launch_copy
+          request_copy unless @record["copy_id"]
 
           copy = wait_for_instance(@record["copy_id"], "running")
           unless tagged?(copy, CAPTURE) && copy.image_id == @record["capture_id"]
@@ -381,6 +399,21 @@ module Kitchen
           end
 
           copy
+        end
+
+        def request_copy
+          recovering = @record["copy_requested"]
+          options = @record.fetch("copy_options").transform_keys(&:to_sym)
+          save("copy_requested" => true)
+          response = @client.run_instances(**build_copy_request(options, @record.fetch("capture_id"), @record["id"]))
+          save("copy_id" => response.instances.first.instance_id)
+        rescue ::Aws::Errors::ServiceError => error
+          # A first launch explicitly rejected by EC2 created no copy. If a
+          # previous request may have succeeded, preserve the journal and token.
+          raise if recovering || !REJECTED_COPY_LAUNCH_CODES.include?(error.code)
+
+          save("copy_requested" => false)
+          raise Failed, "EC2 rejected the preparation instance launch (#{error.code})."
         end
 
         def copy_options(source, source_volume_id)
@@ -427,9 +460,10 @@ module Kitchen
           id = @record.fetch("copy_id")
           image = resolve_image(@name, id, FINAL, "artifact_id")
           unless image || @record["artifact_id"]
-            copy = instance_data(id)
-            unless tagged?(copy, CAPTURE) && copy.state.name == "stopped"
-              raise Pending, "The prepared copy must remain stopped for capture."
+            # A missing copy after submission does not prove CreateImage failed.
+            copy = @record["artifact_id_requested"] ? instance_data(id) : prepared_copy
+            unless copy && tagged?(copy, CAPTURE) && copy.state.name == "stopped"
+              raise Pending, "The prepared copy must remain stopped for capture. Reconcile any pending image request."
             end
 
             submit_image(@name, id, FINAL, "artifact_id")
@@ -522,9 +556,11 @@ module Kitchen
           wait_for_instance(id, "stopped")
         end
 
-        def instance_data(id)
+        def instance_data(id, missing: :ignore)
           @client.describe_instances(instance_ids: [id]).reservations.flat_map(&:instances).first
         rescue ::Aws::EC2::Errors::InvalidInstanceIDNotFound
+          raise Failed, "The prepared instance #{id} is gone." if missing == :fail
+
           nil
         end
 
@@ -611,9 +647,14 @@ module Kitchen
 
         def cleanup_capture
           return if @record["capture_cleaned"]
-          return unless @record["capture_id"]
+          return unless @record["capture_id_requested"] || @record["capture_id"]
 
-          image = resolve_image(@record["capture_name"], @source_id, CAPTURE, "capture_id")
+          name = @record.fetch("capture_name")
+          image = if @record["capture_id"]
+                    resolve_image(name, @source_id, CAPTURE, "capture_id")
+                  else
+                    poll("AMI #{name} ownership before cleanup") { resolve_image(name, @source_id, CAPTURE, "capture_id") }
+                  end
           @client.deregister_image(image_id: image.image_id) if image
           cleanup_snapshots(CAPTURE)
           save("capture_cleaned" => true)

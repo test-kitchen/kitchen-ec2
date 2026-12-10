@@ -440,8 +440,8 @@ No driver configuration changes are needed.
 
 Use `kitchen package INSTANCE` with Test Kitchen 4.2.1. On Core versions with
 the snapshot command, use `kitchen snapshot export INSTANCE`. Export supports
-Canonical Ubuntu Server 24.04 LTS on EC2, one EBS root disk, and SSH key
-authentication with passwordless sudo. Use an on-demand VPC instance with
+Canonical Ubuntu Server 24.04 LTS in the commercial AWS partition, one EBS
+root disk, and SSH key authentication with passwordless sudo. Use an on-demand VPC instance with
 default tenancy, one network interface, and no instance store.
 
 ```yaml

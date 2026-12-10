@@ -150,7 +150,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
       tags: tags, description: params[:description], architecture: "x86_64"
     }
     @snapshots << { snapshot_id: "snap-#{id}", volume_id: "vol-1234", state: "completed", tags: tags }
-    if @lose_artifact_response && instance_id == copy
+    if (@lose_artifact_response && instance_id == copy) || (@lose_capture_response && instance_id == source)
       return "RequestTimeout"
     end
 
@@ -386,6 +386,90 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(journal).to include("id" => attempt, "artifact_id" => artifact, "phase" => "ready")
     final_submissions = @writes.count { |operation, params| operation == :create_image && params[:instance_id] == copy }
     expect(final_submissions).to eq(1)
+  end
+
+  it "cleans up an unacknowledged source capture if the source disk changes" do
+    @lose_capture_response = true
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    expect(journal).to include("capture_id_requested" => true)
+    expect(journal).not_to have_key("capture_id")
+    @disks = [{ device_name: "/dev/sda1", ebs: { volume_id: "vol-replacement" } }]
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /disk layout changed/)
+    expect(@images).to be_empty
+    expect(@snapshots).to be_empty
+    expect(@key_pair).to be_nil
+    expect(journal).to include("phase" => "failed")
+  end
+
+  %w{VcpuLimitExceeded InvalidGroup.NotFound}.each do |reason|
+    it "removes the source capture when EC2 rejects the first copy launch with #{reason}" do
+      client.stub_responses(:run_instances, ->(context) do
+        context.params[:dry_run] ? "DryRunOperation" : reason
+      end)
+
+      expect { driver.package(state) }.to raise_error(Kitchen::UserError, /EC2 rejected the preparation instance launch/)
+      expect(@power[source]).to eq("running")
+      expect(@images).to be_empty
+      expect(@snapshots).to be_empty
+      expect(@key_pair).to be_nil
+      expect(journal).to include("phase" => "failed")
+    end
+  end
+
+  it "cleans up the source capture if the prepared copy is terminated" do
+    allow(connection).to receive(:upload) { @power[copy] = "terminated" }
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /prepared instance .* is gone/)
+    expect(@images).to be_empty
+    expect(@snapshots).to be_empty
+    expect(@key_pair).to be_nil
+    expect(journal).to include("phase" => "failed")
+  end
+
+  it "cleans up if EC2 no longer knows the prepared instance" do
+    client.stub_responses(:describe_instances, ->(context) do
+      id = context.params.fetch(:instance_ids).first
+      next "InvalidInstanceID.NotFound" if @copy_gone && id == copy
+
+      { reservations: [{ owner_id: account, instances: [server_data(id)] }] }
+    end)
+    allow(connection).to receive(:upload) { @copy_gone = true }
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /prepared instance .* is gone/)
+    expect(@images).to be_empty
+    expect(@snapshots).to be_empty
+    expect(@key_pair).to be_nil
+    expect(journal).to include("phase" => "failed")
+  end
+
+  it "cleans up if the prepared instance is terminated before final capture is requested" do
+    client.stub_responses(:describe_images, ->(context) do
+      image_name = context.params[:filters]&.first&.fetch(:values)&.first
+      @power[copy] = "terminated" if image_name == name && @power[copy] == "stopped"
+      { images: [image_name ? @images[image_name] : official_image].compact }
+    end)
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /prepared instance .* is gone/)
+    expect(@images).to be_empty
+    expect(@snapshots).to be_empty
+    expect(@key_pair).to be_nil
+    expect(journal).to include("phase" => "failed")
+    expect(journal).not_to have_key("artifact_id_requested")
+  end
+
+  it "preserves the capture and copy token after an uncertain launch followed by a quota error" do
+    responses = %w{RequestTimeout VcpuLimitExceeded}
+    client.stub_responses(:run_instances, ->(context) do
+      write(context) { responses.shift }
+    end)
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run the same export/)
+    expect(journal).to include("phase" => "prepare", "copy_requested" => true)
+    expect(@images.values.map { |image| image[:image_id] }).to eq([capture])
+    launches = @writes.select { |operation, _| operation == :run_instances }
+    expect(launches.map { |_, params| params[:client_token] }).to eq([journal.fetch("id")] * 2)
   end
 
   it "never resubmits an acknowledged artifact when subsequent reads cannot see it" do

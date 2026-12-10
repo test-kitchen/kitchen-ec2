@@ -1,4 +1,5 @@
 # frozen_string_literal: true
+# SPDX-License-Identifier: Apache-2.0
 
 require "digest" unless defined?(Digest)
 require "shellwords" unless defined?(Shellwords)

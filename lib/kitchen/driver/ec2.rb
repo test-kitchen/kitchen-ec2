@@ -437,10 +437,17 @@ module Kitchen
       end
 
       # Exports the provisioned instance into a private EBS-backed AMI.
+      #
+      # @param state [Hash] the Kitchen instance state
+      # @return [String] the available AMI ID
       def package(state)
         Aws::AmiExport.new(self, instance, config, state).call
       end
 
+      # Exports the instance and runs the configured Inspector scan when enabled.
+      #
+      # @param state [Hash] the verified Kitchen instance state
+      # @return [String] the available AMI ID
       def publish(state)
         Aws::AmiExport.new(self, instance, config, state).call(publish: true)
       end
