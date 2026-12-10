@@ -488,7 +488,8 @@ module Kitchen
 
         info("EC2 instance <#{state[:server_id]}> ready (hostname: #{state[:hostname]}).")
 
-        refresh_hostname_after_elastic_ip(state) if associate_elastic_ips(state)
+        primary_elastic_ip = associate_elastic_ips(state)
+        refresh_hostname_after_elastic_ip(state, primary_elastic_ip) if primary_elastic_ip
 
         if config[:use_instance_connect]
           instance_connect_setup_ready(state)
@@ -1569,7 +1570,7 @@ module Kitchen
       # this driver creates on a caller's behalf is tagged.
       #
       # @api private
-      # @return [String] the new allocation ID
+      # @return [Aws::EC2::Types::AllocateAddressResult] the new address
       def allocate_elastic_ip
         ec2.client.allocate_address(
           domain: "vpc",
@@ -1584,7 +1585,7 @@ module Kitchen
               ],
             },
           ]
-        ).allocation_id
+        )
       end
 
       # Every interface that asked for an Elastic IP, and what it asked for.
@@ -1643,57 +1644,77 @@ module Kitchen
       #
       # @param state [Hash] the instance state, updated in place with
       #   `:auto_elastic_ip_allocation_ids` for any newly-allocated addresses
-      # @return [void]
+      # @return [String, nil] the new public IP of the primary interface, if requested
       def associate_elastic_ips(state)
         requests = elastic_ip_requests
         return if requests.empty?
 
-        network_interface_ids_by_device_index =
-          ec2.client.describe_instances(instance_ids: [state[:server_id]])
-            .reservations.first.instances.first.network_interfaces
-            .to_h { |eni| [eni.attachment.device_index, eni.network_interface_id] }
+        device_indices = requests.map(&:first)
+        network_interface_ids = wait_for_elastic_ip(state, "network interfaces at device indices #{device_indices.join(", ")}") do
+          result = ec2.client.describe_instances(instance_ids: [state[:server_id]])
+          server = result.reservations.first&.instances&.first
+          ids = Array(server&.network_interfaces).to_h { |eni| [eni.attachment&.device_index, eni.network_interface_id] }
+          ids if device_indices.all? { |index| ids[index] }
+        end
 
+        primary_public_ip = nil
         requests.each do |device_index, value|
-          network_interface_id = network_interface_ids_by_device_index[device_index]
-          next unless network_interface_id
-
-          allocation_id =
+          network_interface_id = network_interface_ids.fetch(device_index)
+          address =
             if value == true
-              allocate_elastic_ip.tap { |id| (state[:auto_elastic_ip_allocation_ids] ||= []) << id }
+              allocate_elastic_ip.tap { |new_address| (state[:auto_elastic_ip_allocation_ids] ||= []) << new_address.allocation_id }
             else
-              find_elastic_ip(value).allocation_id
+              find_elastic_ip(value)
             end
+          allocation_id = address.allocation_id
 
           info("Associating Elastic IP allocation <#{allocation_id}> with network interface " \
                "<#{network_interface_id}> (device index #{device_index}).")
-          # AWS moves an address that is already associated elsewhere unless
-          # told not to. {#assert_elastic_ips_available!} has already refused
-          # one; this covers it being taken in the meantime.
+          # The address may have become occupied since the preflight check.
           ec2.client.associate_address(allocation_id:, network_interface_id:, allow_reassociation: false)
+          primary_public_ip = address.public_ip if device_index == 0
         end
+        primary_public_ip
       end
 
-      # Re-resolve `state[:hostname]` after Elastic IPs are associated.
-      #
-      # `wait_until_ready` caches the hostname before {#associate_elastic_ips}
-      # ever runs, so whenever the primary interface's only route to a public
-      # address is a freshly associated `elastic_ip`, that cached value is
-      # already stale by the time it is stored -- usually the private
-      # address, since that is what a multi-interface instance with no public
-      # IP resolves to. Left uncorrected, the transport spends the rest of
-      # `create` trying to reach an address nothing routes to from outside
-      # the VPC.
+      # Wait for EC2 to report the primary Elastic IP before choosing the
+      # transport address. An older response can still describe a private-only
+      # instance or include the public IP that the Elastic IP replaced.
       #
       # @api private
       # @param state [Hash] the instance state, updated in place
+      # @param public_ip [String] the Elastic IP just associated with the primary interface
       # @return [void]
-      def refresh_hostname_after_elastic_ip(state)
-        aws_instance = ec2.get_instance(state[:server_id])
-        resolved = hostname(aws_instance, config[:interface])
-        resolved = hostname(aws_instance, nil) if resolved.nil? || resolved == ""
-        state[:hostname] = resolved
+      def refresh_hostname_after_elastic_ip(state, public_ip)
+        interface = config[:interface]
+        return unless interface.nil? || %w{dns public}.include?(interface)
+
+        state[:hostname] = wait_for_elastic_ip(state, "public endpoint for Elastic IP #{public_ip}") do
+          server = ec2.get_instance(state[:server_id])
+          next unless server.public_ip_address == public_ip
+
+          resolved = hostname(server, interface)
+          resolved unless resolved.nil? || resolved.empty?
+        end
         info("EC2 instance <#{state[:server_id]}> hostname updated to #{state[:hostname]} " \
              "after associating an Elastic IP.")
+      end
+
+      # Retry reads while EC2 makes interface and address changes visible.
+      def wait_for_elastic_ip(state, description)
+        attempts = config[:retryable_tries]
+        1.upto(attempts) do |attempt|
+          result = with_request_limit_backoff(state) do
+            yield
+          rescue ::Aws::EC2::Errors::InvalidInstanceIDNotFound
+            # A newly launched instance may not be visible on every read.
+            nil
+          end
+          return result if result
+
+          sleep(config[:retryable_sleep]) if attempt < attempts
+        end
+        raise Kitchen::ActionFailed, "Timed out waiting for #{description} on EC2 instance <#{state[:server_id]}>."
       end
 
       # Release every Elastic IP this instance's create allocated.

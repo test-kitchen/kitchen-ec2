@@ -1546,8 +1546,8 @@ RSpec.describe Kitchen::Driver::Ec2 do
 
       # launch_instance uses this to decide whether to refresh
       # state[:hostname] -- see #refresh_hostname_after_elastic_ip.
-      it "returns a truthy value" do
-        expect(driver.associate_elastic_ips(state)).to be_truthy
+      it "returns the public address associated with the primary interface" do
+        expect(driver.associate_elastic_ips(state)).to eq("203.0.113.10")
       end
 
       it "tags the new address as created by test-kitchen" do
@@ -1632,7 +1632,7 @@ RSpec.describe Kitchen::Driver::Ec2 do
 
     context "with elastic_ip only on an additional network_interfaces entry" do
       let(:config) do
-        { image_id: "ami-1", network_interfaces: [{ elastic_ip: true }] }
+        { image_id: "ami-1", network_interfaces: [{ elastic_ip: true }], retryable_tries: 3, retryable_sleep: 0 }
       end
 
       it "associates only the additional interface, leaving the primary alone" do
@@ -1643,6 +1643,27 @@ RSpec.describe Kitchen::Driver::Ec2 do
           network_interface_id: "eni-secondary",
           allow_reassociation: false
         )
+      end
+
+      it "retries until the requested interface is visible before allocating an address" do
+        ec2_client.stub_responses(:describe_instances, [
+          "InvalidInstanceID.NotFound",
+          { reservations: [{ instances: [{ network_interfaces: [primary_eni] }] }] },
+          { reservations: [{ instances: [instance_data] }] },
+        ])
+
+        driver.associate_elastic_ips(state)
+
+        expect(requests_for(ec2_client, :describe_instances).size).to eq(3)
+        expect(request_params_for(ec2_client, :associate_address)[:network_interface_id]).to eq("eni-secondary")
+      end
+
+      it "fails without allocating an address if the requested interface stays missing" do
+        ec2_client.stub_responses(:describe_instances, reservations: [{ instances: [{ network_interfaces: [primary_eni] }] }])
+
+        expect { driver.associate_elastic_ips(state) }.to raise_error(Kitchen::ActionFailed, /network interfaces at device indices 1/)
+        expect(requests_for(ec2_client, :describe_instances).size).to eq(3)
+        expect(requests_for(ec2_client, :allocate_address)).to be_empty
       end
     end
 
@@ -1739,31 +1760,43 @@ RSpec.describe Kitchen::Driver::Ec2 do
   # freshly associated elastic_ip would otherwise leave the rest of #create
   # trying to reach a stale (usually private) address.
   describe "#refresh_hostname_after_elastic_ip" do
-    before { state[:server_id] = "i-0123456789abcdef0" }
+    before do
+      state[:server_id] = "i-0123456789abcdef0"
+      state[:hostname] = "10.0.0.5"
+    end
 
     context "with an explicit public interface preference" do
-      let(:config) { { image_id: "ami-1", interface: "public" } }
-      let(:server) { instance_double(::Aws::EC2::Instance, public_ip_address: "203.0.113.10") }
+      let(:config) { { image_id: "ami-1", interface: "public", retryable_tries: 3, retryable_sleep: 0 } }
 
-      before { allow(aws_client).to receive(:get_instance).and_return(server) }
+      it "waits for the requested Elastic IP even if an old public address is visible" do
+        missing = instance_double(::Aws::EC2::Instance, public_ip_address: nil)
+        old = instance_double(::Aws::EC2::Instance, public_ip_address: "198.51.100.10")
+        ready = instance_double(::Aws::EC2::Instance, public_ip_address: "203.0.113.10")
+        allow(aws_client).to receive(:get_instance).and_return(missing, old, ready)
 
-      it "replaces a stale hostname with the instance's current public address" do
-        state[:hostname] = "10.0.0.5"
-
-        driver.refresh_hostname_after_elastic_ip(state)
+        driver.refresh_hostname_after_elastic_ip(state, "203.0.113.10")
 
         expect(state[:hostname]).to eq("203.0.113.10")
+        expect(aws_client).to have_received(:get_instance).exactly(3).times
+      end
+
+      it "fails clearly if the Elastic IP never becomes visible" do
+        server = instance_double(::Aws::EC2::Instance, public_ip_address: nil, private_ip_address: "10.0.0.5")
+        allow(aws_client).to receive(:get_instance).and_return(server)
+
+        expect { driver.refresh_hostname_after_elastic_ip(state, "203.0.113.10") }
+          .to raise_error(Kitchen::ActionFailed, /public endpoint for Elastic IP 203.0.113.10/)
+        expect(aws_client).to have_received(:get_instance).exactly(3).times
       end
     end
 
     context "with an explicit private interface preference" do
       let(:config) { { image_id: "ami-1", interface: "private" } }
-      let(:server) { instance_double(::Aws::EC2::Instance, private_ip_address: "10.0.0.5") }
 
-      before { allow(aws_client).to receive(:get_instance).and_return(server) }
+      it "keeps the existing private hostname without waiting for the public address" do
+        expect(aws_client).not_to receive(:get_instance)
 
-      it "honors it rather than preferring the newly associated public address" do
-        driver.refresh_hostname_after_elastic_ip(state)
+        driver.refresh_hostname_after_elastic_ip(state, "203.0.113.10")
 
         expect(state[:hostname]).to eq("10.0.0.5")
       end
