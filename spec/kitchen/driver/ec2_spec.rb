@@ -1379,6 +1379,17 @@ RSpec.describe Kitchen::Driver::Ec2 do
       )
     end
 
+    context "with launch-time interfaces on several cards" do
+      let(:config) do
+        super().merge(network_interfaces: [{}, { network_card_index: 1, device_index: 2 }])
+      end
+
+      it "uses the first free device index on the primary card" do
+        driver.attach_network_interface(state)
+        expect(request_params_for(ec2_client, :attach_network_interface)[:device_index]).to eq(2)
+      end
+    end
+
     context "when the interface is already attached elsewhere" do
       let(:ec2_client) do
         stub_ec2_client(
@@ -1497,6 +1508,21 @@ RSpec.describe Kitchen::Driver::Ec2 do
   end
 
   describe "#associate_elastic_ips" do
+    around do |example|
+      Dir.mktmpdir do |dir|
+        @eip_root = dir
+        example.run
+      end
+    end
+
+    let(:state_file) { Kitchen::StateFile.new(@eip_root, driver.instance.name) }
+
+    before do
+      allow(driver.config).to receive(:[]).and_call_original
+      allow(driver.config).to receive(:[]).with(:kitchen_root).and_return(@eip_root)
+      allow(aws_client).to receive(:single_attempt_client).and_return(ec2_client)
+    end
+
     let(:primary_eni) { { attachment: { device_index: 0 }, network_interface_id: "eni-primary" } }
     let(:secondary_eni) { { attachment: { device_index: 1 }, network_interface_id: "eni-secondary" } }
     let(:instance_data) { { network_interfaces: [primary_eni, secondary_eni] } }
@@ -1550,8 +1576,9 @@ RSpec.describe Kitchen::Driver::Ec2 do
       it "tags the new address as created by test-kitchen" do
         driver.associate_elastic_ips(state)
 
-        expect(request_params_for(ec2_client, :allocate_address)[:tag_specifications]).to eq([
-          { resource_type: "elastic-ip", tags: [{ key: "created-by", value: "test-kitchen" }] },
+        expect(request_params_for(ec2_client, :allocate_address)[:tag_specifications]).to match([
+          { resource_type: "elastic-ip", tags: [{ key: "created-by", value: "test-kitchen" },
+                                                { key: "kitchen-allocation-request", value: a_string_matching(/\A[0-9a-f-]{36}\z/) }] },
         ])
       end
 
@@ -1559,6 +1586,115 @@ RSpec.describe Kitchen::Driver::Ec2 do
         driver.associate_elastic_ips(state)
 
         expect(state[:auto_elastic_ip_allocation_ids]).to eq(["eipalloc-new"])
+      end
+    end
+
+    context "when AWS accepts an allocation and the response is lost" do
+      let(:config) { { image_id: "ami-1", elastic_ip: true, retryable_tries: 2, retryable_sleep: 0 } }
+
+      it "requires recovery before a subsequent create can allocate again" do
+        expect { driver.create(pending_elastic_ip_allocations: ["previous-request"]) }
+          .to raise_error(Kitchen::ActionFailed, /Run destroy/)
+        expect(requests_for(ec2_client, :allocate_address)).to be_empty
+      end
+
+      it "clears the recovery intent when AWS rejects the request" do
+        ec2_client.stub_responses(:allocate_address, "AddressLimitExceeded")
+        expect { driver.associate_elastic_ips(state) }.to raise_error(::Aws::EC2::Errors::AddressLimitExceeded)
+        expect(state_file.read).not_to have_key(:pending_elastic_ip_allocations)
+      end
+
+      it "persists the request first and retries until its tagged allocation is visible" do
+        token = nil
+        ec2_client.stub_responses(:allocate_address, lambda do |context|
+          token = context.params[:tag_specifications].first[:tags].last[:value]
+          expect(state_file.read[:pending_elastic_ip_allocations]).to eq([token])
+          raise Seahorse::Client::NetworkingError, IOError.new("response lost")
+        end)
+        expect { driver.associate_elastic_ips(state) }.to raise_error(Seahorse::Client::NetworkingError)
+        recovered = state_file.read
+        ec2_client.stub_responses(:describe_addresses, addresses: [])
+        expect { driver.release_elastic_ips(recovered) }.to raise_error(Kitchen::ActionFailed, /allocation request/)
+        expect(recovered[:pending_elastic_ip_allocations]).to eq([token])
+
+        tags = [{ key: "created-by", value: "test-kitchen" }, { key: "kitchen-allocation-request", value: token }]
+        ec2_client.stub_responses(:describe_addresses, addresses: [
+          { allocation_id: "eipalloc-unrelated", tags: tags.first(1) },
+          { allocation_id: "eipalloc-accepted", tags: tags },
+        ])
+        driver.release_elastic_ips(recovered)
+        expect(request_params_for(ec2_client, :release_address)).to eq(allocation_id: "eipalloc-accepted")
+        expect(recovered).not_to have_key(:pending_elastic_ip_allocations)
+      end
+    end
+
+    context "when the association response for a Kitchen-owned allocation is lost" do
+      let(:config) { { image_id: "ami-1", elastic_ip: true, retryable_sleep: 0 } }
+
+      it "recovers the association on the requested ENI and releases the allocation" do
+        ec2_client.stub_responses(:associate_address, lambda do |_context|
+          raise Seahorse::Client::NetworkingError, IOError.new("association response lost")
+        end)
+        expect { driver.associate_elastic_ips(state) }.to raise_error(Seahorse::Client::NetworkingError)
+        ec2_client.stub_responses(:describe_addresses, addresses: [{
+          allocation_id: "eipalloc-new", network_interface_id: "eni-primary", association_id: "assoc-owned"
+        }])
+        driver.release_elastic_ips(state_file.read)
+        expect(request_params_for(ec2_client, :disassociate_address)).to eq(association_id: "assoc-owned")
+        expect(request_params_for(ec2_client, :release_address)).to eq(allocation_id: "eipalloc-new")
+      end
+    end
+
+    context "when the response to associating a borrowed address on a retained ENI is lost" do
+      let(:config) do
+        { image_id: "ami-1", network_interfaces: [{ elastic_ip: "eipalloc-borrowed", delete_on_termination: false }],
+          retryable_tries: 2, retryable_sleep: 0 }
+      end
+
+      before do
+        ec2_client.stub_responses(:describe_addresses, addresses: [{ allocation_id: "eipalloc-borrowed" }])
+        ec2_client.stub_responses(:associate_address, lambda do |_context|
+          expect(state_file.read[:pending_elastic_ip_associations]).to eq([%w{eipalloc-borrowed eni-secondary}])
+          raise Seahorse::Client::NetworkingError, IOError.new("association response lost")
+        end)
+        expect { driver.associate_elastic_ips(state) }.to raise_error(Seahorse::Client::NetworkingError)
+      end
+
+      it "preserves an association replaced on the same borrowed allocation and ENI" do
+        recovered = state_file.read
+        ec2_client.stub_responses(:describe_addresses, addresses: [])
+        expect { driver.release_elastic_ips(recovered) }.to raise_error(Kitchen::ActionFailed, /eipalloc-borrowed/)
+        expect(recovered[:pending_elastic_ip_associations]).to eq([%w{eipalloc-borrowed eni-secondary}])
+        ec2_client.stub_responses(:describe_addresses, addresses: [{
+          allocation_id: "eipalloc-borrowed", network_interface_id: "eni-secondary", association_id: "assoc-replacement"
+        }])
+        expect { driver.release_elastic_ips(recovered) }
+          .to raise_error(Kitchen::ActionFailed, /Manually reconcile.*eipalloc-borrowed.*eni-secondary.*assoc-replacement/)
+        expect(state_file.read[:pending_elastic_ip_associations]).to eq([%w{eipalloc-borrowed eni-secondary}])
+        expect(requests_for(ec2_client, :disassociate_address)).to be_empty
+        expect(requests_for(ec2_client, :release_address)).to be_empty
+      end
+
+      it "finishes when termination already removed the ENI and its association" do
+        recovered = state_file.read
+        recovered.delete(:server_id)
+        ec2_client.stub_responses(:describe_addresses, addresses: [{ allocation_id: "eipalloc-borrowed" }])
+        ec2_client.stub_responses(:describe_network_interfaces, "InvalidNetworkInterfaceID.NotFound")
+
+        driver.release_elastic_ips(recovered)
+        expect(recovered).not_to have_key(:pending_elastic_ip_associations)
+        expect(requests_for(ec2_client, :disassociate_address)).to be_empty
+        expect(requests_for(ec2_client, :release_address)).to be_empty
+      end
+
+      it "leaves a subsequent association to another interface alone" do
+        recovered = state_file.read
+        ec2_client.stub_responses(:describe_addresses, addresses: [{
+          allocation_id: "eipalloc-borrowed", network_interface_id: "eni-other", association_id: "assoc-other"
+        }])
+        driver.release_elastic_ips(recovered)
+        expect(requests_for(ec2_client, :disassociate_address)).to be_empty
+        expect(requests_for(ec2_client, :release_address)).to be_empty
       end
     end
 
@@ -1658,7 +1794,7 @@ RSpec.describe Kitchen::Driver::Ec2 do
       it "fails without allocating an address if the requested interface stays missing" do
         ec2_client.stub_responses(:describe_instances, reservations: [{ instances: [{ network_interfaces: [primary_eni] }] }])
 
-        expect { driver.associate_elastic_ips(state) }.to raise_error(Kitchen::ActionFailed, /network interfaces at device indices 1/)
+        expect { driver.associate_elastic_ips(state) }.to raise_error(Kitchen::ActionFailed, %r{network interfaces at card/device 0/1})
         expect(requests_for(ec2_client, :describe_instances).size).to eq(3)
         expect(requests_for(ec2_client, :allocate_address)).to be_empty
       end
@@ -1682,6 +1818,26 @@ RSpec.describe Kitchen::Driver::Ec2 do
           network_interface_id: "eni-tertiary",
           allow_reassociation: false
         )
+      end
+    end
+
+    context "with two interfaces at device index zero on different cards" do
+      let(:config) do
+        { image_id: "ami-1", network_interfaces: [{ network_card_index: 1, device_index: 0, elastic_ip: true }],
+          retryable_tries: 2, retryable_sleep: 0 }
+      end
+
+      it "waits for the requested card and keeps the primary endpoint unchanged" do
+        other = { attachment: { network_card_index: 1, device_index: 0 }, network_interface_id: "eni-other" }
+        ec2_client.stub_responses(:describe_instances, [
+          { reservations: [{ instances: [{ network_interfaces: [primary_eni] }] }] },
+          { reservations: [{ instances: [{ network_interfaces: [other, primary_eni] }] }] },
+        ])
+
+        expect(driver.associate_elastic_ips(state)).to be_nil
+        expect(requests_for(ec2_client, :describe_instances).size).to eq(2)
+        expect(request_params_for(ec2_client, :associate_address)[:network_interface_id]).to eq("eni-other")
+        expect(state[:elastic_ip_associations]).to eq([%w{eipalloc-new eipassoc-1}])
       end
     end
 
@@ -1787,6 +1943,26 @@ RSpec.describe Kitchen::Driver::Ec2 do
       end
     end
 
+    [nil, "dns"].each do |preference|
+      context "when the IP changes before DNS with interface #{preference.inspect}" do
+        let(:config) { { image_id: "ami-1", interface: preference, retryable_tries: 2, retryable_sleep: 0 } }
+
+        it "never hands the transport a name pointing to the old address" do
+          server = instance_double(::Aws::EC2::Instance, public_ip_address: "203.0.113.10", private_ip_address: "10.0.0.5")
+          allow(server).to receive(:public_dns_name).and_return("old.example", "new.example")
+          allow(aws_client).to receive(:get_instance).and_return(server)
+          allow(Addrinfo).to receive(:getaddrinfo).with("old.example", nil, :INET, :STREAM)
+            .and_return([Addrinfo.ip("198.51.100.10")])
+          allow(Addrinfo).to receive(:getaddrinfo).with("new.example", nil, :INET, :STREAM)
+            .and_return([Addrinfo.ip("10.0.0.5")])
+
+          driver.refresh_hostname_after_elastic_ip(state, "203.0.113.10")
+
+          expect(state[:hostname]).to eq(preference ? "new.example" : "203.0.113.10")
+        end
+      end
+    end
+
     context "with an explicit private interface preference" do
       let(:config) { { image_id: "ami-1", interface: "private" } }
 
@@ -1811,6 +1987,36 @@ RSpec.describe Kitchen::Driver::Ec2 do
         { allocation_id: "eipalloc-1" },
         { allocation_id: "eipalloc-2" }
       )
+      expect(state).not_to have_key(:auto_elastic_ip_allocation_ids)
+    end
+
+    it "retries failed disassociation on a retained ENI and never releases a borrowed allocation" do
+      state[:elastic_ip_associations] = [%w{eipalloc-borrowed assoc-1}, %w{eipalloc-owned assoc-2}]
+      state[:auto_elastic_ip_allocation_ids] = %w{eipalloc-owned}
+      ec2_client.stub_responses(:disassociate_address, ["RequestLimitExceeded", {}, {}])
+
+      expect { driver.release_elastic_ips(state) }.to raise_error(Kitchen::ActionFailed, /eipalloc-borrowed/)
+      expect(state[:elastic_ip_associations]).to eq([%w{eipalloc-borrowed assoc-1}])
+
+      driver.release_elastic_ips(state)
+      expect(requests_for(ec2_client, :disassociate_address).map { |r| r[:params][:association_id] })
+        .to eq(%w{assoc-1 assoc-2 assoc-1})
+      expect(requests_for(ec2_client, :release_address).map { |r| r[:params][:allocation_id] }).to eq(%w{eipalloc-owned})
+      expect(state).not_to have_key(:elastic_ip_associations)
+    end
+
+    it "keeps an owned allocation until its association is gone" do
+      state[:elastic_ip_associations] = [%w{eipalloc-owned assoc-1}]
+      state[:auto_elastic_ip_allocation_ids] = %w{eipalloc-owned}
+      ec2_client.stub_responses(:disassociate_address, ["RequestLimitExceeded", "InvalidAssociationID.NotFound"])
+
+      expect { driver.release_elastic_ips(state) }.to raise_error(Kitchen::ActionFailed)
+      expect(requests_for(ec2_client, :release_address)).to be_empty
+      expect(state[:auto_elastic_ip_allocation_ids]).to eq(%w{eipalloc-owned})
+
+      driver.release_elastic_ips(state)
+      expect(request_params_for(ec2_client, :release_address)).to eq(allocation_id: "eipalloc-owned")
+      expect(state).not_to have_key(:elastic_ip_associations)
       expect(state).not_to have_key(:auto_elastic_ip_allocation_ids)
     end
 
@@ -2153,6 +2359,23 @@ RSpec.describe Kitchen::Driver::Ec2 do
       expect { driver.destroy(state) }.to raise_error(Kitchen::ActionFailed)
       expect(driver).to have_received(:release_allocated_host).with(state)
       expect(state[:auto_elastic_ip_allocation_ids]).to eq(%w{eipalloc-1})
+    end
+
+    it "attempts independent cleanup after security group and key failures and retries outstanding resources" do
+      state[:auto_security_group_id] = "sg-created"
+      state[:auto_key_id] = "key-created"
+      state[:auto_elastic_ip_allocation_ids] = %w{eipalloc-owned}
+      ec2_client.stub_responses(:delete_security_group, ["DependencyViolation", {}])
+      ec2_client.stub_responses(:delete_key_pair, ["RequestLimitExceeded", {}])
+      allow(driver).to receive(:release_allocated_host)
+
+      expect { driver.destroy(state) }.to raise_error(Kitchen::ActionFailed)
+      expect(driver).to have_received(:release_allocated_host)
+      expect(state).to include(auto_security_group_id: "sg-created", auto_key_id: "key-created")
+      driver.destroy(state)
+      expect(requests_for(ec2_client, :release_address).size).to eq(1)
+      expect(state).not_to have_key(:auto_security_group_id)
+      expect(state).not_to have_key(:auto_key_id)
     end
 
     # An auto-created security group cannot be deleted while an instance is

@@ -355,6 +355,13 @@ driver:
   network_interface_count: 2
 ```
 
+If EC2 loses the response to an association request for a borrowed Elastic IP,
+`kitchen destroy` reports the allocation, interface and observed association
+IDs when ownership is uncertain. Check those IDs against your AWS records.
+After manually reconciling the association, remove its matching allocation and
+interface pair from `pending_elastic_ip_associations` in the instance's Kitchen
+state file and rerun destroy.
+
 `elastic_ip` works the same way inside a `network_interfaces` entry, to put
 the address on an additional interface instead of the primary one:
 
