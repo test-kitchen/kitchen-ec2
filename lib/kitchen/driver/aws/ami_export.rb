@@ -35,7 +35,8 @@ module Kitchen
 
         def initialize(driver, instance, config, state)
           @driver = driver
-          @client = driver.ec2.client
+          @ec2 = driver.ec2
+          @client = @ec2.client
           @state = state
           @region = @client.config.region
           @settings = config[:ami_export] || {}
@@ -52,9 +53,7 @@ module Kitchen
           validate_settings
           configure_inspector_scan if publish
           @deadline = clock + @timeout
-          @account = ::Aws::STS::Client.new(region: @region, credentials: @client.config.credentials,
-            http_proxy: @client.config.http_proxy, ssl_verify_peer: @client.config.ssl_verify_peer,
-            ssl_ca_bundle: @client.config.ssl_ca_bundle, stub_responses: @client.config.stub_responses).get_caller_identity.account
+          @account = @ec2.service_client(::Aws::STS::Client).get_caller_identity.account
           with_journal do
             @record = File.exist?(@journal_path) ? JSON.parse(File.read(@journal_path)) : nil
             if @record.nil? || new_attempt?
@@ -176,7 +175,7 @@ module Kitchen
           end
 
           require_relative "ami_inspector_scan"
-          @inspector_scan = AmiInspectorScan.new(@driver, @client.config)
+          @inspector_scan = AmiInspectorScan.new(@driver, @ec2.service_client(::Aws::Inspector2::Client))
         end
 
         def with_journal

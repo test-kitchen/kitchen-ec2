@@ -74,9 +74,40 @@ RSpec.describe Kitchen::Driver::Aws::Client do
     end
   end
 
+  describe "#service_client" do
+    it "reuses the EC2 session and connection settings after the SDK defaults change" do
+      credentials = ::Aws::Credentials.new("key", "secret", "token")
+      ec2_client = ::Aws::EC2::Client.new(
+        region: "eu-west-2", credentials: credentials, stub_responses: true,
+        http_proxy: "http://proxy.example.com:8080", ssl_verify_peer: false,
+        ssl_ca_bundle: "/example/ca.pem", retry_limit: 7, retry_mode: "standard", max_attempts: 4
+      )
+      allow(wrapper).to receive(:client).and_return(ec2_client)
+      ::Aws.config.update(region: "us-east-1", credentials: ::Aws::Credentials.new("other", "other"))
+
+      service_config = wrapper.service_client(::Aws::STS::Client).config
+      expect(service_config.credentials).to equal(credentials)
+      expect(service_config.region).to eq("eu-west-2")
+      expect(service_config.http_proxy).to eq(ec2_client.config.http_proxy)
+      expect(service_config.ssl_verify_peer).to be(false)
+      expect(service_config.ssl_ca_bundle).to eq("/example/ca.pem")
+      expect(service_config.retry_limit).to eq(7)
+      expect(service_config.retry_mode).to eq("standard")
+      expect(service_config.max_attempts).to eq(4)
+      expect(service_config.stub_responses).to be(true)
+    end
+  end
+
   describe "#resource" do
     it "returns an EC2 resource" do
       expect(wrapper.resource).to be_an(::Aws::EC2::Resource)
+    end
+
+    it "uses the same EC2 client for resource calls and raw requests" do
+      ec2_client = wrapper.client
+      ::Aws.config.update(region: "eu-central-1")
+
+      expect(wrapper.resource.client).to equal(ec2_client)
     end
 
     it "memoizes the resource" do

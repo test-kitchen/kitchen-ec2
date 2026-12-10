@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-require_relative "../standard_platform"
+require_relative "amazon"
 
 module Kitchen
   module Driver
@@ -42,7 +42,7 @@ module Kitchen
           # @see StandardPlatform#find_image
           def image_search
             search = {
-              "owner-id" => "137112412989",
+              "owner-id" => Amazon::AMI_OWNER_ID,
               "name" => version ? "amzn2-ami-hvm-2.0.#{version}*" : "amzn2-ami-hvm-2.0.*",
             }
             search["architecture"] = architecture if architecture

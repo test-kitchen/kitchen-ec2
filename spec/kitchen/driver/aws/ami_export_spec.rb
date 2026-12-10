@@ -62,7 +62,9 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     state_file.write(state)
 
     allow(driver).to receive(:instance).and_return(instance)
-    allow(driver).to receive(:ec2).and_return(instance_double(Kitchen::Driver::Aws::Client, client: client))
+    ec2 = Kitchen::Driver::Aws::Client.new(client.config.region)
+    allow(ec2).to receive(:client).and_return(client)
+    allow(driver).to receive(:ec2).and_return(ec2)
     allow(Aws::STS::Client).to receive(:new).and_return(sts)
     allow(transport).to receive(:connection).and_return(connection)
     allow(transport).to receive(:[]).with(:password).and_return(nil)

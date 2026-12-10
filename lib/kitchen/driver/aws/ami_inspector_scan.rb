@@ -13,12 +13,10 @@ module Kitchen
 
         class Failed < Kitchen::UserError; end
 
-        def initialize(driver, ec2_config)
+        def initialize(driver, client)
           @driver = driver
-          @region = ec2_config.region
-          @client = ::Aws::Inspector2::Client.new(region: @region, credentials: ec2_config.credentials,
-            http_proxy: ec2_config.http_proxy, ssl_verify_peer: ec2_config.ssl_verify_peer,
-            ssl_ca_bundle: ec2_config.ssl_ca_bundle, stub_responses: ec2_config.stub_responses)
+          @client = client
+          @region = client.config.region
         end
 
         def call(image_id, client_token, scan_id)

@@ -457,6 +457,12 @@ driver:
     timeout: 1800
 ```
 
+Choose the source through the driver's usual platform search, `image_search`,
+or `image_id`. The standard platform searches use their publisher filters
+for Ubuntu, Amazon Linux, RHEL and other supported platforms. Export reads the
+AMI of the actual instance. STS and Inspector use the same AWS session as
+EC2, including the driver's AWS profile, Region and connection settings.
+
 Set an explicit AMI name that is unused in the account and Region.
 `description` is optional EC2 metadata and may be up to 255 characters.
 The copy uses the source subnet, security groups and existing on-disk SSH
