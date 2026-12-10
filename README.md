@@ -477,8 +477,11 @@ changes the guest. It removes standard OpenSSH authorisation files under
 `/home` and `/root` and host keys under `/etc/ssh`, resets machine identity,
 and cleans cloud-init's instance state. The base image must regenerate host
 keys and install the supplied launch key on first boot. Use
-`cleanup` to remove build-only packages and files from the copy. Package
-cleanup uses the guest's dpkg or RPM package database:
+`cleanup` to remove build-only packages and files from the copy. The exporter
+detects the guest's package manager before sending its cleanup command. It
+supports dpkg (Debian and Ubuntu), RPM
+(including Amazon Linux, Fedora, RHEL and SUSE), APK (Alpine), and pacman
+(Arch). The Linux guest still needs to meet the AMI export requirements above.
 
 ```yaml
 driver:
@@ -492,9 +495,11 @@ driver:
         - /etc/cinc
 ```
 
-Package and path lists default to empty. Keep runtime packages and files out of
-these lists. Include any additional build credentials and files your project
-creates, and verify the application on a fresh instance from the published AMI.
+Package and path lists default to empty. Use package names as recorded by the
+guest's package manager. APK also removes dependencies that are no longer
+needed. Keep runtime packages and files out of these lists. Include any
+additional build credentials and files your project creates, and verify the
+application on a fresh instance from the published AMI.
 Use a new AMI name when changing cleanup for an image that already exists.
 
 Kitchen tags the resources it creates so it can identify them during retries

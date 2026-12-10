@@ -6,6 +6,7 @@ require "timeout" unless defined?(Timeout)
 require "kitchen/state_file"
 
 require_relative "ami_export_errors"
+require_relative "ami_export_package_cleanup"
 
 module Kitchen
   module Driver
@@ -24,6 +25,24 @@ module Kitchen
           done
         SH
 
+        # The SSH transport reports exit codes, so this probe needs no stdout capture.
+        PACKAGE_MANAGER_PROBE = <<~'SH'
+          if command -v dpkg >/dev/null && test -s /var/lib/dpkg/status; then
+            exit 0
+          fi
+          if command -v apk >/dev/null && test -s /lib/apk/db/installed; then
+            exit 40
+          fi
+          if command -v pacman >/dev/null; then
+            set -- /var/lib/pacman/local/*/desc
+            test ! -f "$1" || exit 41
+          fi
+          if command -v rpm >/dev/null; then
+            exit 42
+          fi
+          exit 43
+        SH
+
         RESET_IDENTITY = <<~'SH'
           set -eu
           for directory in /home /root; do
@@ -34,17 +53,29 @@ module Kitchen
           cloud-init clean --logs --machine-id --seed
         SH
 
-        CHECK_PREPARED = <<~'SH'
+        CHECK_MACHINE_IDENTITY = <<~'SH'
           set -eu
-          case "$(cat /etc/machine-id 2>/dev/null || true)" in
-            ""|uninitialized) ;;
-            *) exit 1 ;;
-          esac
-          if [ -e /var/lib/dbus/machine-id ]; then
+          if [ -e /etc/machine-id ] || [ -L /etc/machine-id ]; then
+            test -f /etc/machine-id
+            test -r /etc/machine-id
+            if [ -s /etc/machine-id ]; then
+              printf 'uninitialized\n' | cmp -s - /etc/machine-id
+            fi
+          fi
+          if [ -e /var/lib/dbus/machine-id ] || [ -L /var/lib/dbus/machine-id ]; then
+            test -f /var/lib/dbus/machine-id
             cmp -s /var/lib/dbus/machine-id /etc/machine-id
           fi
+        SH
+
+        CHECK_CLOUD_INIT_STATE = <<~'SH'
+          set -eu
           test ! -e /var/lib/cloud/instance
           test ! -L /var/lib/cloud/instance
+        SH
+
+        CHECK_SSH_KEYS = <<~'SH'
+          set -eu
           for key in /etc/ssh/ssh_host_*_key*; do
             test ! -e "$key"
             test ! -L "$key"
@@ -93,10 +124,10 @@ module Kitchen
               connection.execute("test \"$(cloud-init query instance_id)\" = #{Shellwords.escape(copy.instance_id)}")
               packages = cleanup.fetch("packages")
               paths = cleanup.fetch("paths")
-              connection.execute("sudo -n #{shell(package_cleanup(packages))}") unless packages.empty?
+              remove_packages(connection, packages) unless packages.empty?
               connection.execute("sudo -n rm -rf -- #{Shellwords.join(paths)}") unless paths.empty?
               connection.execute("sudo -n #{shell(RESET_IDENTITY)}")
-              connection.execute("sudo -n #{shell(CHECK_PREPARED)}")
+              verify_prepared(connection)
             end
           end
         end
@@ -127,28 +158,40 @@ module Kitchen
 
         private
 
-        def package_cleanup(packages)
-          names = Shellwords.join(packages)
-          <<~SH
-            set -eu
-            if command -v dpkg >/dev/null && test -s /var/lib/dpkg/status; then
-              dpkg --purge #{names}
-            elif command -v rpm >/dev/null; then
-              rpm -qa >/dev/null
-              set --
-              for package in #{names}; do
-                if rpm -q "$package" >/dev/null; then
-                  set -- "$@" "$package"
-                fi
-              done
-              if [ "$#" -gt 0 ]; then
-                rpm -e "$@"
-              fi
-            else
-              echo "AMI cleanup requires a dpkg or RPM package database." >&2
-              exit 1
-            fi
-          SH
+        # Detects the package manager on the copy, then sends only its cleanup command.
+        def remove_packages(connection, packages)
+          manager = package_manager(connection)
+          connection.execute("sudo -n #{shell(AmiExportPackageCleanup.command(manager, packages))}")
+        end
+
+        # Reads the guest's package databases through the existing SSH connection.
+        def package_manager(connection)
+          connection.execute("sudo -n #{shell(PACKAGE_MANAGER_PROBE)}")
+          :dpkg
+        rescue Kitchen::Transport::SshFailed => error
+          case error.exit_code
+          when 40 then :apk
+          when 41 then :pacman
+          when 42 then :rpm
+          when 43
+            raise AmiExportErrors::Failed, "AMI package cleanup requires dpkg, RPM, APK, or pacman."
+          else
+            raise
+          end
+        end
+
+        # Checks that the disposable copy can be captured without its build identity.
+        def verify_prepared(connection)
+          verify_guest_check(connection, CHECK_MACHINE_IDENTITY, "machine identity")
+          verify_guest_check(connection, CHECK_CLOUD_INIT_STATE, "cloud-init state")
+          verify_guest_check(connection, CHECK_SSH_KEYS, "SSH keys")
+        end
+
+        # Reports which guest check failed without exposing the transport command.
+        def verify_guest_check(connection, command, check)
+          connection.execute("sudo -n #{shell(command)}")
+        rescue Kitchen::Transport::TransportFailed
+          raise AmiExportErrors::Failed, "Could not verify that #{check} was cleared."
         end
 
         def shell(code)

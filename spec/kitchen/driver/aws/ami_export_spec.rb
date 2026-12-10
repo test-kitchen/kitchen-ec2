@@ -173,7 +173,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(transport).to have_received(:connection).with(state.merge(hostname: "192.0.2.2"))
     expect(connection).to have_received(:execute).with(identity_reset)
     expect(connection).not_to have_received(:upload)
-    expect(connection).not_to have_received(:execute).with(/dpkg --purge/)
+    expect(connection).not_to have_received(:execute).with(%r{/var/lib/dpkg/status})
     expect(@power).to eq(source => "running", copy => "terminated")
     expect(@images.keys).to eq([name])
     expect(@snapshots.map { |snapshot| snapshot[:snapshot_id] }).to eq(["snap-#{artifact}"])
@@ -279,18 +279,37 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     end
   end
 
-  it "runs declarative cleanup on the disposable guest before resetting identity" do
+  it "detects the disposable guest's package manager before sending its cleanup command" do
     config[:ami_export][:cleanup] = { packages: %w{cinc chef}, paths: ["/var/tmp/kitchen build", "/etc/chef"] }
     commands = []
-    allow(connection).to receive(:execute) { |command| commands << command }
+    allow(connection).to receive(:execute) do |command|
+      commands << command
+      if command.include?("/var/lib/dpkg/status")
+        raise Kitchen::Transport::SshFailed.new("package manager probe", 42)
+      end
+    end
 
     expect(driver.package(state)).to eq(artifact)
     identity_check = commands.index { |command| command.include?("cloud-init query instance_id") }
-    remove_packages = commands.index { |command| command.include?("dpkg") && command.include?("cinc") }
+    detection = commands.index { |command| command.include?("/var/lib/dpkg/status") }
+    remove_packages = commands.index { |command| command.include?("rpm") && command.include?("cinc") }
     remove_paths = commands.index("sudo -n rm -rf -- /var/tmp/kitchen\\ build /etc/chef")
     reset = commands.index { |command| identity_reset.match?(command) }
-    expect([identity_check, remove_packages, remove_paths, reset]).to eq((identity_check..reset).to_a)
+    expect([identity_check, detection, remove_packages, remove_paths, reset]).to eq((identity_check..reset).to_a)
+    expect(commands.fetch(remove_packages)).not_to match(/dpkg|apk|pacman/)
+    expect(commands.fetch(detection)).not_to match(/cinc|chef/)
     expect(connection).not_to have_received(:upload)
+  end
+
+  it "stops before guest cleanup when no supported package manager is detected" do
+    config[:ami_export][:cleanup] = { packages: ["cinc"] }
+    allow(connection).to receive(:execute).with(%r{/var/lib/dpkg/status})
+      .and_raise(Kitchen::Transport::SshFailed.new("package manager probe", 43))
+
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /requires dpkg, RPM, APK, or pacman/)
+    expect(connection).not_to have_received(:execute).with(/cinc/)
+    expect(connection).not_to have_received(:execute).with(identity_reset)
+    expect(@power).to eq(source => "running", copy => "terminated")
   end
 
   it "uses the configured description only as metadata on the published image" do
@@ -329,26 +348,6 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
 
     expect { driver.package(state) }.to raise_error(Kitchen::UserError, /different AWS account/)
     expect(@writes).to be_empty
-  end
-
-  it "uses RPM to batch-remove requested packages present in the package database" do
-    rpm = File.join(@root, "rpm")
-    File.write(rpm, <<~'SH')
-      #!/bin/sh
-      case "$1" in
-        -qa) exit 0 ;;
-        -q) test "$2" != absent ;;
-        -e) shift; printf '%s\n' "$@" ;;
-        *) exit 2 ;;
-      esac
-    SH
-    File.chmod(0o700, rpm)
-    guest = Kitchen::Driver::Aws::AmiExportGuest.allocate
-    command = guest.send(:package_cleanup, %w{first absent second})
-
-    stdout, stderr, status = Open3.capture3({ "PATH" => @root }, "/bin/sh", "-c", command)
-    expect(status.success?).to be(true), stderr
-    expect(stdout.lines.map(&:chomp)).to eq(%w{first second})
   end
 
   it "uses configured ownership tags throughout export and cleanup" do
@@ -428,10 +427,34 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
 
   it "generates valid shell for the guest validation commands" do
     guest = Kitchen::Driver::Aws::AmiExportGuest
-    [guest::PROBE, guest::RESET_IDENTITY, guest::CHECK_PREPARED].each do |command|
+    checks = [guest::CHECK_MACHINE_IDENTITY, guest::CHECK_CLOUD_INIT_STATE, guest::CHECK_SSH_KEYS]
+    [guest::PROBE, guest::RESET_IDENTITY, *checks].each do |command|
       _, error, status = Open3.capture3("/bin/sh", "-n", stdin_data: command)
       expect(status.success?).to be(true), error
     end
+  end
+
+  it "checks the exact machine-id sentinel and rejects a dangling D-Bus ID" do
+    machine_id = File.join(@root, "machine-id")
+    dbus_id = File.join(@root, "dbus-machine-id")
+    check = Kitchen::Driver::Aws::AmiExportGuest::CHECK_MACHINE_IDENTITY
+      .gsub("/etc/machine-id", Shellwords.escape(machine_id))
+      .gsub("/var/lib/dbus/machine-id", Shellwords.escape(dbus_id))
+
+    ["", "uninitialized\n"].each do |content|
+      File.write(machine_id, content)
+      expect(Open3.capture3("/bin/sh", "-c", check).last).to be_success
+    end
+    %W{\n uninitialized\n\n}.each do |content|
+      File.write(machine_id, content)
+      expect(Open3.capture3("/bin/sh", "-c", check).last).not_to be_success
+    end
+
+    File.write(machine_id, "")
+    File.symlink(machine_id, dbus_id)
+    expect(Open3.capture3("/bin/sh", "-c", check).last).to be_success
+    File.unlink(machine_id)
+    expect(Open3.capture3("/bin/sh", "-c", check).last).not_to be_success
   end
 
   it "leaves a stopped source stopped" do
@@ -516,6 +539,23 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(@images).to be_empty
     expect(@snapshots).to be_empty
     expect(journal).to include("phase" => "failed")
+  end
+
+  {
+    "machine identity" => /cmp.*-s/,
+    "cloud-init state" => %r{/var/lib/cloud/instance},
+    "SSH keys" => /-name.*authorized_keys.*-print/,
+  }.each do |check, command|
+    it "reports failed verification of #{check} and cleans up the disposable copy" do
+      allow(connection).to receive(:execute).with(command).and_raise(Kitchen::Transport::SshFailed, "guest check failed")
+
+      message = "Preparation failed on #{copy}. Could not verify that #{check} was cleared."
+      expect { driver.package(state) }.to raise_error(Kitchen::UserError, /#{Regexp.escape(message)}\z/)
+      expect(@power).to eq(source => "running", copy => "terminated")
+      expect(@images).to be_empty
+      expect(@snapshots).to be_empty
+      expect(journal).to include("phase" => "failed")
+    end
   end
 
   it "restores the source after losing the response to its stop request" do

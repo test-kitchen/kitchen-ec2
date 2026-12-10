@@ -218,6 +218,8 @@ module Kitchen
             @journal.save("prepare_started" => true)
             begin
               @guest.prepare(copy, @settings.cleanup, @resources.remaining)
+            rescue AmiExportErrors::Failed => error
+              raise AmiExportErrors::Failed, "Preparation failed on #{copy.instance_id}. #{error.message}"
             rescue StandardError => error
               raise AmiExportErrors::Failed, "Preparation failed on #{copy.instance_id} (#{error.class})."
             end
