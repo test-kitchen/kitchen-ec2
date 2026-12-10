@@ -11,7 +11,7 @@ The driver applies sensible defaults wherever it can: if you only specify a plat
 
 ## Requirements
 
-- Ruby 3.1 or later (already satisfied if you use Cinc Workstation)
+- Ruby 4.0 or later
 - An [AWS account](https://aws.amazon.com/) and credentials
 - The [AWS CLI](https://docs.aws.amazon.com/cli/latest/userguide/installing.html), which is the easiest way to configure those credentials
 
