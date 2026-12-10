@@ -25,10 +25,11 @@ module Kitchen
       class SsmSessionManager
         # @param config [Hash] the driver config
         # @param logger [Kitchen::Logger] the logger to report through
-        def initialize(config, logger)
+        # @param client [::Aws::SSM::Client, nil] service client from the driver
+        def initialize(config, logger, client: nil)
           @config = config
           @logger = logger
-          @ssm_client = ::Aws::SSM::Client.new(
+          @ssm_client = client || ::Aws::SSM::Client.new(
             region: config[:region],
             profile: config[:shared_credentials_profile]
           )

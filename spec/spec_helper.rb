@@ -75,9 +75,8 @@ RSpec.configure do |config|
   config.include DriverFactory
   config.include ImageFixtures
 
-  # The AWS SDK is configured process-wide, and `Kitchen::Driver::Aws::Client`
-  # mutates `Aws.config` as a side effect of being constructed. Snapshot and
-  # restore it so that configuration cannot leak between examples.
+  # Specs set process-wide SDK defaults for safety. Restore the defaults so
+  # changes in one example cannot leak into another.
   config.around do |example|
     saved = ::Aws.config.dup
     begin

@@ -31,12 +31,10 @@ module Kitchen
       #
       # @author Tyler Ball <tball@chef.io>
       class Client
-        # Configure the AWS SDK for this driver's connection settings.
+        # Store the driver's options for its own EC2 client.
         #
-        # These settings are applied to the SDK's process-wide configuration
-        # rather than held on this object, so clients built later pick them up.
-        # A nil retry limit is omitted rather than written, so that the SDK's
-        # own default survives.
+        # The SDK still resolves credentials and defaults on first use. The
+        # resource interface and other services share that client's settings.
         #
         # @param region [String] the AWS region, e.g. "us-west-2"
         # @param profile_name [String] shared credentials profile to use
@@ -50,13 +48,8 @@ module Kitchen
           retry_limit = nil,
           ssl_verify_peer = true
         )
-          ::Aws.config.update(
-            region:,
-            profile: profile_name,
-            http_proxy:,
-            ssl_verify_peer:
-          )
-          ::Aws.config.update(retry_limit:) unless retry_limit.nil?
+          @client_options = { region:, profile: profile_name, http_proxy:, ssl_verify_peer: }
+          @client_options[:retry_limit] = retry_limit unless retry_limit.nil?
         end
 
         # create a new AWS EC2 instance
@@ -97,7 +90,26 @@ module Kitchen
         #
         # @return [Aws::EC2::Client]
         def client
-          @client ||= ::Aws::EC2::Client.new
+          @client ||= ::Aws::EC2::Client.new(**@client_options)
+        end
+
+        # Build a service client using the same resolved settings as EC2.
+        #
+        # @param service [Class] the AWS SDK service client class
+        # @return [Seahorse::Client::Base] the configured service client
+        def service_client(service)
+          settings = client.config
+          service.new(
+            region: settings.region,
+            credentials: settings.credentials,
+            http_proxy: settings.http_proxy,
+            ssl_verify_peer: settings.ssl_verify_peer,
+            ssl_ca_bundle: settings.ssl_ca_bundle,
+            retry_limit: settings.retry_limit,
+            retry_mode: settings.retry_mode,
+            max_attempts: settings.max_attempts,
+            stub_responses: settings.stub_responses
+          )
         end
 
         # The EC2 resource interface, for working with instances and images as
@@ -105,7 +117,7 @@ module Kitchen
         #
         # @return [Aws::EC2::Resource]
         def resource
-          @resource ||= ::Aws::EC2::Resource.new
+          @resource ||= ::Aws::EC2::Resource.new(client: client)
         end
       end
     end

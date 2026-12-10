@@ -23,6 +23,8 @@ module Kitchen
         class Amazon < StandardPlatform
           StandardPlatform.platforms["amazon"] = self
 
+          AMI_OWNER_ID = "137112412989".freeze
+
           # The account EC2 creates on this platform's official AMIs.
           #
           # Used as the SSH username when the transport does not specify one.
@@ -42,7 +44,7 @@ module Kitchen
           # @see StandardPlatform#find_image
           def image_search
             search = {
-              "owner-id" => "137112412989",
+              "owner-id" => AMI_OWNER_ID,
               "name" => version ? "amzn-ami-*-#{version}*" : "amzn-ami-*",
             }
             search["architecture"] = architecture if architecture

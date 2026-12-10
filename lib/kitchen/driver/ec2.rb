@@ -26,6 +26,7 @@ require_relative "ec2_version"
 require_relative "aws/client"
 require_relative "aws/dedicated_hosts"
 require_relative "aws/instance_generator"
+require_relative "aws/ami_export"
 require_relative "aws/standard_platform"
 require_relative "aws/standard_platform/alma"
 require_relative "aws/standard_platform/amazon"
@@ -435,6 +436,22 @@ module Kitchen
         raise Kitchen::ActionFailed, create_failure_message(e), e.backtrace
       end
 
+      # Exports the provisioned instance into a private EBS-backed AMI.
+      #
+      # @param state [Hash] the Kitchen instance state
+      # @return [String] the available AMI ID
+      def package(state)
+        Aws::AmiExport.new(self, instance, config, state).call
+      end
+
+      # Exports the instance and runs the configured Inspector scan when enabled.
+      #
+      # @param state [Hash] the verified Kitchen instance state
+      # @return [String] the available AMI ID
+      def publish(state)
+        Aws::AmiExport.new(self, instance, config, state).call(publish: true)
+      end
+
       # Describe a failed create without discarding what actually went wrong.
       #
       # This message used to append "in the specified region <region>. Please
@@ -707,7 +724,9 @@ module Kitchen
       # @return [Kitchen::Driver::Aws::StandardPlatform, nil] nil when no
       #   platform recognizes the image
       def actual_platform
-        @actual_platform ||= Aws::StandardPlatform.from_image(self, image) if image
+        return unless image
+
+        @actual_platform ||= Aws::StandardPlatform.from_image(self, image)
       end
 
       # The platform requested by the Test Kitchen platform name.
@@ -855,7 +874,7 @@ module Kitchen
 
         if config[:subnet_filter]
           # => Enable cascading through matching subnets
-          client = ::Aws::EC2::Client.new(region: config[:region])
+          client = ec2.client
 
           filters = [config[:subnet_filter]].flatten
 
@@ -1421,7 +1440,7 @@ module Kitchen
       # @return [void]
       def attach_network_interface(state)
         info("Attaching Network interface <#{config[:elastic_network_interface_id]}> with the instance <#{state[:server_id]}> .")
-        client = ::Aws::EC2::Client.new(region: config[:region])
+        client = ec2.client
         begin
           check_eni = client.describe_network_interface_attribute({
                                                                     attribute: "attachment",
@@ -1924,7 +1943,9 @@ module Kitchen
       #
       # @return [Kitchen::Driver::Aws::SsmSessionManager]
       def ssm_session_manager
-        @ssm_session_manager ||= Aws::SsmSessionManager.new(config, instance.logger)
+        @ssm_session_manager ||= Aws::SsmSessionManager.new(
+          config, instance.logger, client: ec2.service_client(::Aws::SSM::Client)
+        )
       end
 
       # Wait for an instance to become reachable over SSM.
