@@ -115,6 +115,7 @@ module Kitchen
         # @param copy [::Aws::EC2::Types::Instance] disposable instance
         # @param cleanup [Hash] validated cleanup options
         # @param timeout [Numeric] remaining time for preparation
+        # @yield immediately before the first guest mutation
         def prepare(copy, cleanup, timeout)
           Timeout.timeout(timeout) do
             connect(copy) do |connection|
@@ -124,6 +125,7 @@ module Kitchen
               connection.execute("test \"$(cloud-init query instance_id)\" = #{Shellwords.escape(copy.instance_id)}")
               packages = cleanup.fetch("packages")
               paths = cleanup.fetch("paths")
+              yield
               remove_packages(connection, packages) unless packages.empty?
               connection.execute("sudo -n rm -rf -- #{Shellwords.join(paths)}") unless paths.empty?
               connection.execute("sudo -n #{shell(RESET_IDENTITY)}")

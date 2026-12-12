@@ -12,6 +12,7 @@ module Kitchen
         TIMEOUT = 1800
 
         class Failed < Kitchen::UserError; end
+        class Rejected < Failed; end
 
         def initialize(driver, client)
           @driver = driver
@@ -54,7 +55,7 @@ module Kitchen
               sleep([POLL_INTERVAL, remaining].min)
             else
               detail = [response.scan_status, response.scan_status_reason].compact.join(" ")
-              raise Failed, "Inspector scan #{scan_id} of AMI #{resource[:resource_id]} did not succeed (#{detail})."
+              raise Rejected, "Inspector scan #{scan_id} of AMI #{resource[:resource_id]} did not succeed (#{detail})."
             end
           end
         end

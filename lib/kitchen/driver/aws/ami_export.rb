@@ -36,6 +36,8 @@ module Kitchen
         # @param publish [Boolean] whether to run the configured Inspector scan
         # @return [String] the available AMI ID
         def call(publish: false)
+          @prepared_here = false
+          @inspector_scan = nil
           @settings = AmiExportSettings.new(@raw_settings, @state)
           AmiExportResources.validate_sdk!
           configure_inspector_scan if publish && @settings.inspector_scan?
@@ -79,7 +81,7 @@ module Kitchen
 
         def new_attempt?
           return false if @settings.name == record.fetch("name")
-          return true if terminal?
+          return true if terminal? || record["phase"] == "scan_failed"
 
           raise AmiExportErrors::Pending, "Recover AMI #{record.fetch("name")} before requesting another export."
         end
@@ -103,11 +105,16 @@ module Kitchen
             "source_power" => source.state.name, "source_volume" => disk.volume_id,
             "name" => @settings.name, "description" => @settings.description, "capture_name" => capture_name,
             "ownership_tags" => @settings.ownership_tags, "cleanup" => @settings.cleanup, "copy_options" => options,
-            "phase" => "capture"
+            "inspector_required" => !!@inspector_scan, "phase" => "capture"
           )
         end
 
         def resume
+          if record["phase"] == "ready" && record["inspector_scan_id"] && !record["inspector_scan_complete"]
+            @journal.save("phase" => "scanning")
+          end
+          return handoff(@resources.confirmed_artifact) if %w{scanning scan_failed}.include?(record["phase"])
+
           if terminal?
             return handoff(@resources.confirmed_artifact) if record["phase"] == "ready"
 
@@ -158,7 +165,9 @@ module Kitchen
             end
             @resources.wait_for_source_snapshot
           ensure
-            restore_source if record["restore_source"]
+            # A lost CreateImage response does not establish a safe capture point.
+            uncertain = record["capture_id_requested"] && !record["capture_snapshot_id"]
+            restore_source if record["restore_source"] && !uncertain
           end
 
           @resources.wait_for_capture_image
@@ -211,13 +220,19 @@ module Kitchen
             raise AmiExportErrors::Failed, "Guest preparation was interrupted. Its result cannot be confirmed."
           end
 
-          unless record["prepared"]
+          resuming = record["prepared"]
+          unless resuming
             @resources.check_name!(@settings.name)
             copy = @resources.launch_copy
             @resources.preflight_preparation(copy)
-            @journal.save("prepare_started" => true)
             begin
-              @guest.prepare(copy, @settings.cleanup, @resources.remaining)
+              @guest.prepare(copy, @settings.cleanup, @resources.remaining) do
+                @journal.save("prepare_started" => true)
+              end
+            rescue AmiExportErrors::Pending, Timeout::Error => error
+              raise unless record["prepare_started"]
+
+              raise AmiExportErrors::Failed, "Preparation interrupted on #{copy.instance_id} (#{error.class})."
             rescue AmiExportErrors::Failed => error
               raise AmiExportErrors::Failed, "Preparation failed on #{copy.instance_id}. #{error.message}"
             rescue StandardError => error
@@ -226,12 +241,13 @@ module Kitchen
             @journal.save("prepared" => true)
           end
 
-          @resources.stop_prepared_copy
+          @resources.stop_prepared_copy(resuming: resuming)
+          @prepared_here = true
           @journal.save("phase" => "image")
         end
 
         def capture_artifact
-          @resources.capture_prepared_copy
+          @resources.capture_prepared_copy(resuming: !@prepared_here)
           report_artifact
           @resources.wait_for_artifact
           @journal.save("phase" => "cleanup")
@@ -255,7 +271,6 @@ module Kitchen
           end
 
           image = @resources.confirmed_artifact
-          @journal.save("phase" => "ready")
           handoff(image)
         end
 
@@ -269,21 +284,26 @@ module Kitchen
 
         def handoff(image)
           report_artifact
-          run_inspector_scan(image.image_id) if @inspector_scan
+          scan_required = @inspector_scan || record["inspector_required"] || %w{scanning scan_failed}.include?(record["phase"])
+          if scan_required && !record["inspector_scan_complete"]
+            @journal.save("phase" => "scanning") unless record["phase"] == "scan_failed"
+            raise AmiExportErrors::Pending, "Resume publication with Inspector enabled." unless @inspector_scan
+
+            run_inspector_scan(image.image_id)
+          end
+          @journal.save("phase" => "ready") unless record["phase"] == "ready"
           @driver.info("AMI #{image.image_id} ready for handoff. Set driver.image_id to #{image.image_id}.")
           image.image_id
         end
 
         def run_inspector_scan(image_id)
-          if record["inspector_scan_complete"]
-            @driver.info("Inspector scan #{record["inspector_scan_id"]} previously succeeded for AMI #{image_id}.")
-            return
-          end
-
           @inspector_scan.call(image_id, record.fetch("id"), record["inspector_scan_id"]) do |scan_id|
             @journal.save("inspector_scan_id" => scan_id)
           end
           @journal.save("inspector_scan_complete" => true)
+        rescue AmiInspectorScan::Rejected
+          @journal.save("phase" => "scan_failed")
+          raise
         end
 
         def summary

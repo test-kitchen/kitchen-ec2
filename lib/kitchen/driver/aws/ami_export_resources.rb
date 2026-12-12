@@ -84,20 +84,30 @@ module Kitchen
           poll("the source root snapshot") do
             image = resolve_image(record["capture_name"], @source_id, :source_copy, "capture_id")
             ensure_image_state!(image)
-            snapshot = tagged_snapshots(:source_copy).find { |item| item.volume_id == record["source_volume"] }
+            next unless image
+
+            id = mapped_snapshot_id(image)
+            next unless id
+
+            snapshot = owned_snapshot(id, :source_copy)
+            if snapshot && snapshot.volume_id != record["source_volume"]
+              raise AmiExportErrors::Pending, "Snapshot #{id} does not match the recorded source volume."
+            end
             if snapshot&.state == "error"
               raise AmiExportErrors::Failed, "Source snapshot #{snapshot.snapshot_id} failed."
             end
 
-            if image && snapshot && %w{pending completed}.include?(snapshot.state)
+            if snapshot && %w{pending completed}.include?(snapshot.state)
               @journal.save("capture_snapshot_id" => snapshot.snapshot_id)
               true
             end
           end
         end
 
-        def stop_prepared_copy
+        def stop_prepared_copy(resuming:)
           copy = prepared_copy
+          refuse_recapture! if resuming
+
           stop_instance(copy.instance_id, copy.state.name) { |running| verify_copy_ownership!(running) }
         end
 
@@ -105,7 +115,7 @@ module Kitchen
           @client.start_instances(instance_ids: [@source_id])
         end
 
-        def capture_prepared_copy
+        def capture_prepared_copy(resuming:)
           id = record.fetch("copy_id")
           name = record.fetch("name")
           image = resolve_image(name, id, :artifact, "artifact_id")
@@ -113,6 +123,7 @@ module Kitchen
             submit_image(name, id, :artifact, "artifact_id") do
               # A missing copy after submission does not prove CreateImage failed.
               copy = prepared_copy(uncertain_capture: record["artifact_id_requested"])
+              refuse_recapture! if resuming
               unless copy.state.name == "stopped"
                 raise AmiExportErrors::Pending, "The prepared copy must remain stopped for capture. Reconcile any pending image request."
               end
@@ -190,6 +201,7 @@ module Kitchen
 
           copy = wait_for_instance(record["copy_id"], "running")
           verify_copy_ownership!(copy)
+          remember_copy_volume(copy)
           copy
         end
 
@@ -243,6 +255,7 @@ module Kitchen
           if copy
             verify_copy_ownership!(copy)
             unless copy.state.name == "terminated"
+              remember_copy_volume(copy)
               @client.terminate_instances(instance_ids: [copy.instance_id])
               wait_for_instance(copy.instance_id, "terminated")
             end
@@ -250,16 +263,7 @@ module Kitchen
             raise AmiExportErrors::Pending, "The preparation launch outcome is still unknown."
           end
 
-          poll("preparation volumes to be deleted") do
-            volumes = @client.describe_volumes(filters: tag_filters(:source_copy)).flat_map(&:volumes)
-              .select { |volume| tagged?(volume, :source_copy) }
-            volumes.each do |volume|
-              @client.delete_volume(volume_id: volume.volume_id) if %w{available error}.include?(volume.state)
-            rescue ::Aws::EC2::Errors::InvalidVolumeNotFound
-              next
-            end
-            volumes.empty?
-          end
+          cleanup_copy_volume
           @journal.save("copy_cleaned" => true)
         end
 
@@ -273,8 +277,7 @@ module Kitchen
                   else
                     poll("AMI #{name} ownership before cleanup") { resolve_image(name, @source_id, :source_copy, "capture_id") }
                   end
-          @client.deregister_image(image_id: image.image_id) if image
-          cleanup_snapshots(:source_copy)
+          remove_image_and_snapshot(image, :source_copy, "capture_snapshot_id")
           @journal.save("capture_cleaned" => true)
         end
 
@@ -287,10 +290,8 @@ module Kitchen
             unless FAILED_IMAGE_STATES.include?(image.state) && !image.public
               raise AmiExportErrors::Pending, "The failed artifact has changed in EC2. Check its state before retrying cleanup."
             end
-
-            @client.deregister_image(image_id: image.image_id)
           end
-          cleanup_snapshots(:artifact)
+          remove_image_and_snapshot(image, :artifact, "failed_snapshot_id")
           @journal.save("failed_artifact_cleaned" => true)
         end
 
@@ -327,7 +328,8 @@ module Kitchen
         end
 
         def submit_image(name, instance_id, role, field)
-          if record["#{field}_requested"]
+          recovering = record["#{field}_requested"]
+          if recovering
             # A prior CreateImage may have reached EC2. Check again before
             # replaying the exact same name, which EC2 enforces as unique.
             3.times do
@@ -340,7 +342,15 @@ module Kitchen
 
           yield if block_given?
           @journal.save("#{field}_requested" => true)
-          result = @client.create_image(**image_request(instance_id, name, role, record["id"]))
+          begin
+            result = @client.create_image(**image_request(instance_id, name, role, record["id"]))
+          rescue ::Aws::EC2::Errors::UnauthorizedOperation, ::Aws::EC2::Errors::InvalidParameterValue,
+            ::Aws::EC2::Errors::InvalidParameterCombination, ::Aws::EC2::Errors::IncorrectInstanceState => error
+            raise if recovering
+
+            @journal.save("#{field}_requested" => false)
+            raise AmiExportErrors::Failed, "EC2 rejected capture of #{instance_id} (#{error.code})."
+          end
           @journal.save(field => result.image_id)
           nil
         rescue ::Aws::EC2::Errors::InvalidAMINameDuplicate
@@ -376,6 +386,15 @@ module Kitchen
           "test-kitchen-export-#{@source_id}"
         end
 
+        # A restarted guest may have regenerated identity even if it is stopped again.
+        def refuse_recapture!
+          if record["artifact_id_requested"]
+            raise AmiExportErrors::Pending, "Awaiting the original image request. Cannot replay after a possible guest boot."
+          end
+
+          raise AmiExportErrors::Failed, "Cannot exclude another boot of the prepared copy. Use a new AMI name."
+        end
+
         def prepared_copy(uncertain_capture: false)
           id = record.fetch("copy_id")
           copy = instance_data(id, missing: uncertain_capture ? :ignore : :fail)
@@ -392,6 +411,39 @@ module Kitchen
         def verify_copy_ownership!(copy)
           unless tagged?(copy, :source_copy) && copy.image_id == record["capture_id"]
             raise AmiExportErrors::Pending, "Cannot verify ownership of the preparation instance."
+          end
+        end
+
+        # Record the disposable root while its attachment is still observable.
+        def remember_copy_volume(copy)
+          mappings = copy.block_device_mappings
+          id = mappings.first&.ebs&.volume_id
+          unless mappings.one? && id && id != record["source_volume"] &&
+              mappings.first.device_name == copy.root_device_name &&
+              (!record["copy_volume_id"] || record["copy_volume_id"] == id)
+            raise AmiExportErrors::Pending, "Cannot confirm the disposable root volume."
+          end
+
+          @journal.save("copy_volume_id" => id) unless record["copy_volume_id"]
+        end
+
+        # A detached volume must match both the attachment record and the export tags.
+        def cleanup_copy_volume
+          id = record["copy_volume_id"]
+          raise AmiExportErrors::Pending, "Missing disposable volume ownership evidence." unless id
+
+          poll("preparation volume #{id} to be deleted") do
+            volume = @client.describe_volumes(volume_ids: [id]).volumes.find { |item| item.volume_id == id }
+            next true unless volume
+
+            unless tagged?(volume, :source_copy)
+              raise AmiExportErrors::Pending, "Cannot verify ownership of volume #{id}."
+            end
+
+            @client.delete_volume(volume_id: id) if %w{available error}.include?(volume.state)
+            false
+          rescue ::Aws::EC2::Errors::InvalidVolumeNotFound
+            true
           end
         end
 
@@ -488,22 +540,52 @@ module Kitchen
           nil
         end
 
-        def cleanup_snapshots(role)
-          poll("#{role} snapshots to be deleted") do
-            snapshots = tagged_snapshots(role)
-            snapshots.each do |snapshot|
-              @client.delete_snapshot(snapshot_id: snapshot.snapshot_id)
-            rescue ::Aws::EC2::Errors::InvalidSnapshotNotFound, ::Aws::EC2::Errors::InvalidSnapshotInUse
-              next
+        # Persist the sole EBS mapping before deregistration removes that evidence.
+        def remove_image_and_snapshot(image, role, field)
+          id = record[field]
+          if image
+            mapped = mapped_snapshot_id(image)
+            unless mapped && (!id || id == mapped)
+              raise AmiExportErrors::Pending, "Cannot confirm the snapshot mapping for #{image.image_id}."
             end
-            snapshots.empty?
+
+            id = mapped
+            @journal.save(field => id, "#{field}_verified" => true)
+            owned_snapshot(id, role)
+            @client.deregister_image(image_id: image.image_id)
+          end
+          unless id && record["#{field}_verified"]
+            raise AmiExportErrors::Pending, "Missing snapshot ownership evidence for #{role}."
+          end
+
+          poll("#{role} snapshot #{id} to be deleted") do
+            next true unless owned_snapshot(id, role)
+
+            @client.delete_snapshot(snapshot_id: id)
+            false
+          rescue ::Aws::EC2::Errors::InvalidSnapshotNotFound
+            true
+          rescue ::Aws::EC2::Errors::InvalidSnapshotInUse
+            false
           end
         end
 
-        def tagged_snapshots(role)
-          @client.describe_snapshots(owner_ids: [@account]).flat_map(&:snapshots).select do |snapshot|
-            tagged?(snapshot, role)
+        # Only a single root snapshot is supported.
+        def mapped_snapshot_id(image)
+          ids = image.block_device_mappings.filter_map { |mapping| mapping.ebs&.snapshot_id }
+          ids.first if ids.one?
+        end
+
+        # Refuse a changed owner or role even when the ID still matches.
+        def owned_snapshot(id, role)
+          snapshot = @client.describe_snapshots(snapshot_ids: [id], owner_ids: [@account]).snapshots.find { |item| item.snapshot_id == id }
+          if snapshot && !tagged?(snapshot, role)
+            raise AmiExportErrors::Pending, "Cannot verify ownership of snapshot #{id}."
           end
+
+          snapshot
+        rescue ::Aws::EC2::Errors::InvalidSnapshotNotFound
+          nil
         end
 
         def tag_spec(type, role, export_id = record["id"])
