@@ -2,6 +2,11 @@
 
 kitchen-ec2 now supports AWS Systems Manager (SSM) Session Manager as an alternative transport method to SSH/WinRM. This feature enables Test Kitchen to connect to EC2 instances without requiring direct network connectivity or SSH key management.
 
+[Private AMI export](../README.md#export-a-provisioned-instance-as-a-private-ami)
+requires key-based SSH. The disposable copy has no instance profile, so
+Session Manager cannot connect to it. An EC2 Instance Connect Endpoint can
+provide SSH access to a private subnet.
+
 ## Benefits
 
 - **No SSH/WinRM network access required**: Connect to instances in private subnets without VPN or bastion hosts

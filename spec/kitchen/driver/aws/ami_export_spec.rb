@@ -71,7 +71,11 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     stub_const("Kitchen::Driver::Aws::AmiExport::POLL_INTERVAL", 0.001)
     client.stub_responses(:describe_instance_types, instance_types: [{ instance_type: "t3.micro", instance_storage_supported: false }])
     client.stub_responses(:describe_volumes, ->(context) do
-      volumes = context.params[:volume_ids] ? [{ volume_id: "vol-1234", encrypted: true, kms_key_id: "key-test" }] : []
+      volumes = if context.params[:volume_ids] == ["vol-1234"]
+                  [{ volume_id: "vol-1234", encrypted: true, kms_key_id: "key-test" }]
+                else
+                  @remaining_volumes || []
+                end
       { volumes: volumes }
     end)
     client.stub_responses(:describe_subnets, subnets: [{ subnet_id: "subnet-1234", map_public_ip_on_launch: true }])
@@ -126,7 +130,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
       instance_id: id, image_id: id == source ? base : (@copy_image_id || capture), state: { name: @power.fetch(id) },
       instance_type: "t3.micro", root_device_type: "ebs", virtualization_type: "hvm",
       root_device_name: "/dev/sda1", placement: { tenancy: "default" }, subnet_id: "subnet-1234",
-      block_device_mappings: @disks || [{ device_name: "/dev/sda1", ebs: { volume_id: "vol-1234" } }],
+      block_device_mappings: @disks || [{ device_name: "/dev/sda1", ebs: { volume_id: id == source ? "vol-1234" : "vol-copy" } }],
       network_interfaces: [{ network_interface_id: "eni-1234" }],
       security_groups: [{ group_id: "sg-1234" }],
       public_ip_address: id == source ? @source_address : @copy_address, tags: @copy_tags || []
@@ -149,6 +153,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     @images[params[:name]] = {
       name: params[:name], image_id: id, owner_id: account, source_instance_id: instance_id,
       state: (instance_id == copy && @failed_artifact ? "failed" : "available"), public: false,
+      block_device_mappings: [{ device_name: "/dev/sda1", ebs: { snapshot_id: "snap-#{id}" } }],
       tags: tags, description: params[:description], architecture: "x86_64"
     }
     @snapshots << { snapshot_id: "snap-#{id}", volume_id: "vol-1234", state: "completed", tags: tags }
@@ -242,12 +247,24 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
         expect(Aws::Inspector2::Client).not_to have_received(:new)
       end
 
+      it "retains the scan requirement through interrupted preparation" do
+        @copy_address = nil
+        expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /Re-run/)
+        @copy_address = "192.0.2.3"
+        expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Inspector/)
+        expect(journal["phase"]).to eq("scanning")
+        expect(driver.publish(state)).to eq(artifact)
+        expect(journal).to include("phase" => "ready", "inspector_scan_complete" => true)
+      end
+
       it "resumes a timed-out scan without submitting another scan" do
         stub_const("Kitchen::Driver::Aws::AmiInspectorScan::TIMEOUT", 0)
         inspector.stub_responses(:get_on_demand_scan_status,
           [scan_status.merge(scan_status: "IN_PROGRESS"), scan_status])
 
         expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /still running/)
+        expect(journal["phase"]).to eq("scanning")
+        expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Inspector/)
         expect(driver.publish(state)).to eq(artifact)
         expect(inspector.api_requests.count { |request| request[:operation_name] == :start_on_demand_scan }).to eq(1)
       end
@@ -268,6 +285,7 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
 
         expect { driver.publish(state) }.to raise_error(Kitchen::UserError, /FAILED ACCESS_DENIED/)
         expect(@images.fetch(name).fetch(:image_id)).to eq(artifact)
+        expect(journal["phase"]).to eq("scan_failed")
       end
 
       it "does not contact Inspector when exporting fails" do
@@ -750,5 +768,148 @@ RSpec.describe Kitchen::Driver::Ec2, "#package" do
     expect(driver.package(state)).to eq(artifact)
     expect(journal).to include("id" => attempt, "phase" => "ready")
     expect(@writes.count { |operation, _| operation == :create_image }).to eq(2)
+  end
+
+  it "requires the recorded snapshot and ownership tags together before cleanup" do
+    client.stub_responses(:delete_snapshot, "UnauthorizedOperation")
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /cleanup pending/)
+    original = @snapshots.find { |item| item[:snapshot_id] == journal.fetch("capture_snapshot_id") }
+    unrelated = original.merge(snapshot_id: "snap-unrelated", volume_id: "vol-other")
+    @snapshots << unrelated
+    original[:tags] = []
+    client.stub_responses(:delete_snapshot, ->(context) do
+      write(context) { |params| @snapshots.reject! { |item| item[:snapshot_id] == params[:snapshot_id] }; {} }
+    end)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /ownership/)
+    expect(journal["phase"]).to eq("cleanup")
+    expect(@snapshots).to include(original, unrelated)
+    original[:tags] = unrelated[:tags]
+    expect(driver.package(state)).to eq(artifact)
+    expect(@snapshots).to include(unrelated)
+    expect(@snapshots).not_to include(original)
+  end
+
+  it "cannot use an unverified legacy snapshot ID after deregistration" do
+    client.stub_responses(:delete_snapshot, "UnauthorizedOperation")
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /cleanup pending/)
+    legacy = journal
+    legacy.delete("capture_snapshot_id_verified")
+    File.write(journal_path, JSON.generate(legacy))
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Missing snapshot ownership/)
+    expect(journal["phase"]).to eq("cleanup")
+  end
+
+  it "resumes when a running copy has no SSH address yet" do
+    @copy_address = nil
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run/)
+    expect(journal).not_to have_key("prepare_started")
+    @copy_address = "192.0.2.9"
+    expect(driver.package(state)).to eq(artifact)
+    expect(@writes.count { |op, _| op == :run_instances }).to eq(1)
+  end
+
+  it "refuses to capture a restarted guest after a lost stop response" do
+    client.stub_responses(:stop_instances, ->(context) do
+      write(context) do |params|
+        id = params[:instance_ids].first
+        @power[id] = "stopped"
+        id == copy ? "RequestTimeout" : {}
+      end
+    end)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /Re-run/)
+    @power[copy] = "running"
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /boot/)
+    expect(@images).to be_empty
+    expect(journal["phase"]).to eq("failed")
+  end
+
+  it "keeps the source stopped until a lost capture can be reconciled" do
+    @lose_capture_response = true
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /restoration pending/)
+    expect(@power[source]).to eq("stopped")
+    expect(driver.package(state)).to eq(artifact)
+    expect(@power[source]).to eq("running")
+    expect(@writes.count { |op, _| op == :create_image }).to eq(2)
+  end
+
+  it "restores a running source promptly after a definitive rejection" do
+    client.stub_responses(:create_image, ->(context) { write(context) { "UnauthorizedOperation" } })
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /rejected capture/)
+    expect(@power[source]).to eq("running")
+    expect(journal).to include("phase" => "failed", "restore_source" => false)
+    expect(@key_pair).to be_nil
+  end
+
+  it "cleans up an explicitly rejected final capture" do
+    client.stub_responses(:create_image, ->(context) do
+      write(context) { |params| params[:instance_id] == copy ? "UnauthorizedOperation" : create_image(params) }
+    end)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /rejected capture/)
+    expect(journal["phase"]).to eq("failed")
+    expect(@images).to be_empty
+    expect(@snapshots).to be_empty
+    expect(@key_pair).to be_nil
+  end
+
+  it "checks the original copy volume and ignores other volumes with the same tags" do
+    allow(connection).to receive(:execute).with(identity_reset) do
+      @remaining_volumes = [
+        { volume_id: "vol-other", tags: @copy_tags, state: "available" },
+        { volume_id: "vol-copy", tags: [], state: "available" },
+      ]
+    end
+    client.stub_responses(:delete_volume, ->(context) do
+      write(context) { |params| @remaining_volumes.reject! { |v| v[:volume_id] == params[:volume_id] }; {} }
+    end)
+    expect { driver.package(state) }.to raise_error(Kitchen::UserError, /ownership of volume/)
+    expect(@writes.assoc(:delete_volume)).to be_nil
+    @remaining_volumes.last[:tags] = @copy_tags
+    expect(driver.package(state)).to eq(artifact)
+    expect(@remaining_volumes.map { |v| v[:volume_id] }).to eq(["vol-other"])
+  end
+
+  if Kitchen::Instance.method_defined?(:build) && Kitchen::Instance.method_defined?(:publish)
+    it "recovers a failed Core build with publish on the retained verified instance" do
+      require "kitchen/cli"
+      target = build_driver_with_instance(image_id: base).instance
+      allow(target).to receive(:driver).and_return(driver)
+      allow(target).to receive(:state_file).and_return(state_file)
+      allow(target).to receive(:transition_to).with(:destroy)
+      allow(target).to receive(:verify) { state_file.write(state.merge(last_action: "verify")) }
+      cli = Kitchen::CLI.new
+      allow(cli).to receive(:update_config!)
+      allow(cli.config).to receive(:instances).and_return([target])
+      @copy_address = nil
+      expect { cli.build("all") }.to raise_error(Kitchen::ActionFailed, /Re-run/)
+      expect(target).to have_received(:transition_to).with(:destroy).once
+      expect(state_file.read[:last_action]).to eq("verify")
+      @copy_address = "192.0.2.3"
+      cli.publish("all")
+      expect(journal).to include("phase" => "ready", "artifact_id" => artifact)
+      expect(target).to have_received(:verify).once
+      expect(@writes.count { |op, _| op == :run_instances }).to eq(1)
+    end
+  end
+
+  it "submits the exported ID with two fresh keys after source teardown" do
+    id = driver.publish(state)
+    expect(id).to eq(artifact)
+    @power[source] = "terminated"
+    state_file.destroy
+    2.times do |i|
+      cfg = config.merge(image_id: id, aws_ssh_key_id: "fresh-#{i}", associate_public_ip: false,
+        subnet_id: "subnet-1234", security_group_ids: ["sg-1234"], user_data: nil, region: "us-west-2")
+      consumer = described_class.new(cfg)
+      api = Aws::EC2::Client.new(region: "us-west-2", stub_responses: true)
+      api.stub_responses(:run_instances, instances: [{ instance_id: "i-888#{i}" }])
+      wrapper = Kitchen::Driver::Aws::Client.new("us-west-2")
+      allow(wrapper).to receive(:client).and_return(api)
+      allow(consumer).to receive(:ec2).and_return(wrapper)
+      allow(consumer).to receive(:instance).and_return(instance)
+      allow(consumer).to receive(:debug)
+      expect(consumer.submit_server.id).to eq("i-888#{i}")
+      expect(api.api_requests.map { |r| r[:operation_name] }).to eq([:run_instances])
+      expect(api.api_requests.first[:params]).to include(image_id: artifact, key_name: "fresh-#{i}")
+    end
   end
 end

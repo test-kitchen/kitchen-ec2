@@ -616,8 +616,19 @@ The AMI and its backing snapshot remain in the account after destroying the
 source. Retire the image through EC2 and remove backing snapshots after
 checking whether another AMI still uses them.
 
-After an interruption or timeout, run the same export with the same name,
-description, ownership tags and cleanup settings. If an older export is still waiting for
+If publication fails during `kitchen build`, retry with `kitchen publish INSTANCE`
+on the retained verified source. Repeating `build` replaces the source and
+selects a different journal. Run `kitchen destroy INSTANCE` after success.
+For a standalone export, repeat the original publish or package command.
+Keep the name, description, ownership tags and cleanup settings unchanged.
+
+If EC2 may have accepted a capture, a running source can remain stopped
+until Kitchen confirms the root snapshot. Resume promptly. If snapshot
+ownership changes, check the recorded ID and restore the original tags
+only after verifying ownership. A copy that may have booted since preparation
+cannot be used for a new capture. Kitchen reconciles a submitted image
+request by its original name and ID. If the request remains uncertain, check
+EC2 before intervening. If an older export is still waiting for
 guest preparation, use the driver version that started it to recover it.
 Keep the export journal under
 `.kitchen/ec2-exports/` alongside the project. If an export failed
@@ -646,6 +657,11 @@ sharing the AMI. A failed or incomplete scan fails the publish command and
 leaves the private AMI available for investigation. Keep the export journal
 and retry the same publish to resume an in-progress scan without requesting
 another one. Amazon Inspector charges per scan.
+
+For a requested scan, the journal stays in `scanning` until Inspector reports
+success. A rejected scan records `scan_failed`. Only `ready` signals handoff.
+For older journals, check `inspector_scan_complete` before relying on a
+previously recorded `ready` value when a scan was requested.
 
 The AWS identity used by the driver needs `inspector2:StartOnDemandScan`
 and `inspector2:GetOnDemandScanStatus`. The start API also checks
